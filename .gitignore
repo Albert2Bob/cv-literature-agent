@@ -1,18 +1,46 @@
-# Build and Release Folders
-bin-debug/
-bin-release/
-[Oo]bj/
-[Bb]in/
+# ============================================================
+#  LSB-AI 科研问答系统 · 忽略规则
+# ============================================================
 
-# Other files and folders
-.settings/
+# ---- 虚拟环境 ----
+.venv/
+venv/
+env/
 
-# Executables
-*.swf
-*.air
-*.ipa
-*.apk
+# ---- 敏感配置 ----
+.env
+*.env.bak
 
-# Project files, i.e. `.project`, `.actionScriptProperties` and `.flexProperties`
-# should NOT be excluded as they contain compiler settings and other important
-# information for Eclipse / Flash Builder.
+# ---- 运行时临时目录 ----
+.tmp/
+*.log
+logs/
+
+# ---- 本地产物 / 参考资料（不入版本库） ----
+# output/ 含基准原始数据与个人文档；tmp/ 含渲染预览；smolagents/ 是外部参考源码（自带 .git）
+output/
+tmp/
+smolagents/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ---- 向量库持久化（可由 documents/ 重新生成，不入版本库） ----
+chroma_db/
+
+# ---- 前端 ----
+node_modules/
+dist/
+.vite/
+
+# ---- IDE ----
+.idea/
+.vscode/
+*.iml
+
+# ---- 操作系统 ----
+Thumbs.db
+.DS_Store
