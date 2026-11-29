@@ -47,7 +47,11 @@ log = get_logger("llm.mcp")
 MCP_CALL_TIMEOUT = 30.0     # 单次工具调用超时（秒）
 MCP_LOAD_TIMEOUT = 20.0     # 拉取工具列表超时（秒）
 RETRY_INTERVAL = 30.0       # 上次失败后，多久允许再次尝试连接
-MAX_RESULT_CHARS = 4000     # 单个工具返回文本的最大长度
+# 单个工具返回文本的最大长度。
+# 注意：arXiv 检索的 JSON 大约 4.0k 字符，若上限设为 4000 会把 JSON 从中间截断，
+# CodeAgent 里 `json.loads(...)` 必然失败（Invalid control character at char 4000），
+# 白烧好几步。这里放宽到 8000，保证常见检索结果完整；超长结果仍会被截断并注明。
+MAX_RESULT_CHARS = 8000
 
 
 class McpStringInput(BaseModel):

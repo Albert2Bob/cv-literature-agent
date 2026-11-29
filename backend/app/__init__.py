@@ -196,11 +196,13 @@ def create_app():
     from app.routes.paper_reader import paper_bp
     from app.routes.cv_agent import cv_agent_bp
     from app.routes.rag import rag_bp
+    from app.routes.engine import engine_bp
     app.register_blueprint(auth_bp)
     app.register_blueprint(session_bp)
     app.register_blueprint(paper_bp)
     app.register_blueprint(cv_agent_bp)
     app.register_blueprint(rag_bp)
+    app.register_blueprint(engine_bp)
 
     registered = sorted(
         f"{','.join(sorted(m for m in r.methods if m in ('GET', 'POST', 'PUT', 'DELETE')))} {r.rule}"
@@ -223,8 +225,15 @@ def create_app():
             "mode": Config.SYSTEM_NAME,
             "title": Config.SYSTEM_TITLE,
             "modes": {
-                "chain": "论文精读助手 (paper_reader)",
-                "agent": "CV科研问答智能体 (cv_agent)",
+                "chain": "论文精读助手 / Chain 直连 (paper_reader)",
+                "react": "CV科研问答智能体 / ReAct 文本动作 (cv_agent)",
+                "tool_calling": "MultiStepAgent / ToolCallingAgent（原生工具调用）",
+                "code": "MultiStepAgent / CodeAgent（Python 代码动作）",
+            },
+            "agents": {
+                "engines": ["chain", "react", "tool_calling", "code"],
+                "code_exec": Config.AGENT_CODE_EXEC,
+                "max_steps": Config.AGENT_MAX_STEPS,
             },
             "llm": Config.DEEPSEEK_MODEL,
             "redis": redis_status,
