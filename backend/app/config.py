@@ -29,6 +29,20 @@ def _env_int(key: str, default: int) -> int:
         return default
 
 
+def _env_float(key: str, default: float) -> float:
+    """读取浮点型环境变量，解析失败时回退默认值。"""
+    try:
+        return float(_env(key, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_bool(key: str, default: bool) -> bool:
+    """读取布尔型环境变量（1/true/yes/on 视为真）。"""
+    value = _env(key, "1" if default else "0").strip().lower()
+    return value not in ("0", "false", "no", "off", "")
+
+
 class Config:
     """中央配置：LLM / MySQL / Redis / JWT / 服务端口。"""
 
@@ -61,6 +75,28 @@ class Config:
     # ---------- 服务端口 ----------
     BACKEND_PORT = _env_int("BACKEND_PORT", 8124)
     MCP_SERVER_URL = _env("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp")
+
+    # ---------- MultiStepAgent 引擎（手写引擎，见 app/agent/） ----------
+    # 独立温度：Agent 对格式稳定性要求高，低于 Chain 的 0.7
+    AGENT_TEMPERATURE = _env_float("AGENT_TEMPERATURE", 0.2)
+    # 单次运行最大步数（护栏，防止死循环烧额度）
+    AGENT_MAX_STEPS = _env_int("AGENT_MAX_STEPS", 8)
+    AGENT_MAX_TOKENS = _env_int("AGENT_MAX_TOKENS", 4096)
+    AGENT_TIMEOUT = _env_int("AGENT_TIMEOUT", 120)
+    # 每隔几步插入一次计划；0 表示关闭
+    AGENT_PLANNING_INTERVAL = _env_int("AGENT_PLANNING_INTERVAL", 0)
+
+    # ---------- CodeAgent 的代码执行 ----------
+    # 是否允许 code 引擎运行（关闭后 /api/ai/engine/chat?engine=code 会返回 403）
+    AGENT_CODE_EXEC = _env_bool("AGENT_CODE_EXEC", True)
+    # 单步代码执行超时（秒）
+    AGENT_CODE_TIMEOUT = _env_int("AGENT_CODE_TIMEOUT", 15)
+    # 额外允许 import 的模块（逗号分隔，例如 numpy,pandas；危险模块会被强制过滤）
+    AGENT_CODE_IMPORTS = [
+        module.strip()
+        for module in _env("AGENT_CODE_IMPORTS", "").split(",")
+        if module.strip()
+    ]
 
     # ---------- 日志 ----------
     # 控制台等级：DEBUG / INFO / SUCCESS / WARNING / ERROR / CRITICAL

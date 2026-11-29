@@ -11,6 +11,10 @@
     chat_type = 'doc'    论文精读助手（Chain 模式）
     chat_type = 'agent'  CV科研问答智能体（ReAct Agent 模式）
 
+  引擎扩展后新增两个 chat_type（见 app/agent/runtime.py 的 ENGINE_CATALOG）：
+    chat_type = 'tool_calling'  MultiStepAgent / ToolCallingAgent
+    chat_type = 'code'          MultiStepAgent / CodeAgent
+
   摘要策略：
     - 轮次触发：每 SUMMARY_INTERVAL 轮（user+assistant 算一轮）生成一次
     - Token 阈值触发：累计字符数 / 2 估算 token，超过 SUMMARY_TOKEN_THRESHOLD 强制生成
@@ -24,10 +28,17 @@ log = get_logger("chat_history")
 
 # ── 常量 ──────────────────────────────────────────────────────────────
 
-# 对话模式
-CHAT_TYPE_DOC = "doc"        # 论文精读助手（Chain 模式）
-CHAT_TYPE_AGENT = "agent"    # CV科研问答智能体（Agent 模式）
-VALID_CHAT_TYPES = (CHAT_TYPE_DOC, CHAT_TYPE_AGENT)
+# 对话模式（每个模式对应一条独立的会话历史，互不干扰）
+CHAT_TYPE_DOC = "doc"                    # 论文精读助手（Chain 模式）
+CHAT_TYPE_AGENT = "agent"                # CV科研问答智能体（ReAct Agent 模式）
+CHAT_TYPE_TOOL_CALLING = "tool_calling"  # MultiStepAgent / ToolCallingAgent
+CHAT_TYPE_CODE = "code"                  # MultiStepAgent / CodeAgent
+VALID_CHAT_TYPES = (
+    CHAT_TYPE_DOC,
+    CHAT_TYPE_AGENT,
+    CHAT_TYPE_TOOL_CALLING,
+    CHAT_TYPE_CODE,
+)
 
 # 上下文包含的最近消息数量
 RECENT_LIMIT = 50
@@ -275,7 +286,9 @@ def save_summary(session_id, summary_text):
     try:
         with conn.cursor() as cur:
             cur.execute(
-
+                "INSERT INTO chat_summaries (session_id, summary) VALUES (%s, %s) "
+                "ON DUPLICATE KEY UPDATE summary = VALUES(summary)",
+                (session_id, summary_text),
             )
         conn.commit()
     finally:

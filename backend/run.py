@@ -117,10 +117,13 @@ app = create_app()
 if __name__ == "__main__":
     log_banner(log, f"{Config.SYSTEM_TITLE}（{Config.SYSTEM_NAME}）", [
         "Chain 模式 -> 论文精读助手    Agent 模式 -> CV科研问答智能体",
+        "引擎实验室 -> /engines（chain / react / tool_calling / code）",
         f"API   : http://localhost:{Config.BACKEND_PORT}",
         f"DB    : {Config.MYSQL_USER}@{Config.MYSQL_HOST}:{Config.MYSQL_PORT}/{Config.MYSQL_DB}",
         "Redis : 登录会话存储（连接信息已隐藏）",
         f"LLM   : {Config.DEEPSEEK_MODEL} @ {Config.DEEPSEEK_API_BASE}",
+        f"Agent : 温度 {Config.AGENT_TEMPERATURE} / 最多 {Config.AGENT_MAX_STEPS} 步 / "
+        f"代码执行 {'开启' if Config.AGENT_CODE_EXEC else '关闭'}",
         f"密钥  : {mask_secret(Config.DEEPSEEK_API_KEY)}",
         f"日志  : 控制台 {Config.LOG_LEVEL} / 文件 {Config.LOG_DIR if Config.LOG_TO_FILE else '已关闭'}",
     ])
