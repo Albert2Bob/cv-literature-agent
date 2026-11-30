@@ -11,6 +11,9 @@
             <AiAvatarFallback :type="aiType" />
           </div>
           <div class="message-bubble">
+            <div v-if="blockLabel(msg.type)" class="block-label" :class="msg.type">
+              {{ blockLabel(msg.type) }}
+            </div>
             <div class="message-content">
               <MarkdownRenderer :content="msg.content" />
               <span v-if="connectionStatus === 'connecting' && index === messages.length - 1" class="typing-indicator">▋</span>
@@ -160,6 +163,19 @@ const aiAvatar = computed(() => {
     ? '/ai-paper-avatar.png'  // 论文精读助手头像
     : '/ai-cv-avatar.png'     // CV科研问答智能体头像
 })
+
+// 引擎模式的步骤标签：让「思考 / 计划 / 代码 / 工具 / 回答」一眼可分
+const BLOCK_LABELS = {
+  'ai-think': '思考',
+  'ai-plan': '计划',
+  'ai-code': '代码动作',
+  'ai-step': '工具调用',
+  'ai-warn': '自动重试',
+  'ai-final': '回答',
+  'ai-error': '错误'
+}
+
+const blockLabel = (type) => (props.aiType === 'engine' ? BLOCK_LABELS[type] || '' : '')
 
 // 发送消息
 const sendMessage = () => {
@@ -581,6 +597,35 @@ onMounted(() => {
 .ai-think .message-bubble { color: #52647d; background: #f5f7fa; }
 .ai-step .message-bubble { color: #19645f; background: #eaf8f6; }
 .ai-error .message-bubble { color: #a32930; background: #fff1f2; }
+
+/* ---------- 引擎模式：计划 / 代码 / 重试 ---------- */
+.ai-plan .message-bubble { color: #3f4f78; background: #f3f5fd; border: 1px dashed #cfd9f2; }
+.ai-warn .message-bubble { color: #8a5a00; background: #fff8e8; }
+.ai-code .message-bubble { color: #23364f; background: #f7f9fc; border: 1px solid #e2e9f3; }
+.ai-code .message-content :deep(pre) {
+  margin: 2px 0 0;
+  max-height: 360px;
+  overflow: auto;
+}
+
+/* 步骤标签：小号、全大写感觉、与内容区分 */
+.block-label {
+  display: inline-block;
+  margin-bottom: 6px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  line-height: 1.5;
+}
+.block-label.ai-think { color: #5a6c85; background: #e9edf3; }
+.block-label.ai-plan { color: #41528a; background: #e5eafb; }
+.block-label.ai-code { color: #1f5a8a; background: #e3eef8; }
+.block-label.ai-step { color: #0f6b63; background: #d9f2ee; }
+.block-label.ai-warn { color: #8a5a00; background: #f8e9c8; }
+.block-label.ai-final { color: #1552aa; background: #e4eeff; }
+.block-label.ai-error { color: #a32930; background: #fbe2e4; }
 .message-content { font-size: 14px; line-height: 1.72; }
 .message-time { margin-top: 6px; color: #8797ad; font-size: 11px; }
 .message-attachment {

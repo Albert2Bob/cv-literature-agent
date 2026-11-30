@@ -63,6 +63,21 @@
           <span class="btn-icon">→</span>
         </div>
       </div>
+
+      <div class="app-card" @click="navigateTo('/engines')">
+        <div class="card-glow"></div>
+        <div class="app-icon engine-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 3 4 7v10l8 4 8-4V7z"/><path d="M12 3v18M4 7l8 4 8-4"/></svg>
+        </div>
+        <div class="app-info">
+          <div class="app-title">Agent 引擎实验室</div>
+          <div class="app-desc">四条引擎横评：Chain、ReAct、ToolCallingAgent 与 CodeAgent，按任务选引擎</div>
+        </div>
+        <div class="app-button">
+          <span class="btn-text">选择引擎</span>
+          <span class="btn-icon">→</span>
+        </div>
+      </div>
     </div>
     
     <div class="cyber-circles">
@@ -753,6 +768,7 @@ async function handleLogout() {
 .app-card:first-child { border-top: 3px solid var(--paper); }
 .app-card:nth-child(2) { border-top: 3px solid var(--primary); }
 .app-card:nth-child(3) { border-top: 3px solid #7c5ce5; }
+.app-card:nth-child(4) { border-top: 3px solid #ef8b2c; }
 
 .app-card:hover {
   transform: translateY(-4px);
@@ -783,6 +799,7 @@ async function handleLogout() {
 .paper-icon { color: #087f79; background: #e8f7f5; }
 .robot-icon { color: #155ecf; background: #eaf2ff; }
 .rag-icon { color: #6543c5; background: #f0ecff; }
+.engine-icon { color: #b1560a; background: #fff2e4; }
 
 .app-info { margin: 0 0 28px; text-align: left; }
 
@@ -810,6 +827,7 @@ async function handleLogout() {
 
 .app-card:first-child .app-button { color: var(--paper); }
 .app-card:nth-child(3) .app-button { color: #6543c5; }
+.app-card:nth-child(4) .app-button { color: #b1560a; }
 .app-button:hover { box-shadow: none; transform: none; }
 .app-button::before { display: none; }
 .btn-icon { margin-left: 2px; }
@@ -826,10 +844,17 @@ async function handleLogout() {
 }
 
 @media (min-width: 769px) {
-  .apps-container { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .app-card { min-height: 360px; padding: 30px; }
-  .app-icon { margin-bottom: 46px; }
-  .app-title { font-size: 21px; }
+  .apps-container { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+  .app-card { min-height: 300px; padding: 28px 26px; }
+  .app-icon { margin-bottom: 40px; }
+  .app-title { font-size: 20px; }
+}
+
+@media (min-width: 1100px) {
+  .apps-container { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+  .app-card { min-height: 330px; padding: 26px 22px; }
+  .app-title { font-size: 19px; }
+  .app-desc { font-size: 13.5px; }
 }
 
 @media (max-width: 480px) {
