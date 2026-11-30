@@ -212,8 +212,24 @@ export const chatWithCvAgent = (message, sessionId, onMessage, onError) => {
   return connectSSE('/ai/cv_agent/chat', params, onMessage, onError)
 }
 
+// --- Agent 引擎（chain / react / tool_calling / code） -----------
+
+// 引擎目录：后端 ENGINE_CATALOG（含完整介绍与适用场景）
+export const listEngines = () => {
+  return request.get('/ai/engines').then(r => r.data)
+}
+
+// 统一引擎对话入口：SSE 事件见 backend/app/agent/runtime.py 顶部说明
+export const chatWithEngine = (engine, message, sessionId, onMessage, onError) => {
+  const params = { engine, message }
+  if (sessionId) params.session_id = sessionId
+  return connectSSE('/ai/engine/chat', params, onMessage, onError)
+}
+
 export default {
   chatWithPaperReader,
   chatWithPaperPdf,
-  chatWithCvAgent
+  chatWithCvAgent,
+  listEngines,
+  chatWithEngine
 }
