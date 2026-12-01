@@ -26,12 +26,16 @@ MultiStepAgent 内核：多步循环 + 两种动作语言
 |---|---|---|---|
 | 流式 | `generate_stream` token 级 | 每步一次非流式 `generate` | DeepSeek 上 token 级收益有限；步骤级事件已经够前端展示进度 |
 | 多模态 | image/audio 全套 | 全部去掉 | 纯文本科研问答 |
-| managed_agents | 子智能体 | 未实现 | 本期不做，docstring 里已标注 |
+| managed_agents | 子智能体，可多层嵌套 | 支持，但**深度固定为 1** | 多层委派的 token 与调试成本指数上升 |
+| 委派预算 | 无（只有父层 `max_steps`） | 次数 / 子步数 / 墙钟三重预算 | 父层步数数不到子 Agent，必须显式兜底 |
+| 计划模板 | 每个 agent 的 YAML 各一份 | 同样按动作语言分两套 | 计划里展示的工具形态要与实际动作语言一致 |
 | CodeAgent 记忆 | model_output + tool_calls 双份代码 | tool_calls 不参与渲染 | 省 token，避免同一段代码在上下文里出现两次 |
 | 文本兜底 | 解析失败即报错重试 | 工具调用解析失败时可把文本当最终答案 | DeepSeek 经常直接回答问题而不调 final_answer |
 """
 import time
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from typing import Any, Generator
 
 from app.agent.errors import (
@@ -49,6 +53,7 @@ from app.agent.executor import (
     LocalPythonExecutor,
     PythonExecutor,
 )
+from app.agent.managed import DelegationBudget, DelegationLimits, ManagedAgentTool
 from app.agent.memory import (
     ActionStep,
     AgentMemory,
@@ -81,6 +86,7 @@ from app.agent.types import (
 )
 from app.agent.utils import (
     fix_final_answer_code,
+    is_valid_name,
     parse_code_blobs,
     parse_json_if_needed,
     populate_template,
@@ -90,7 +96,10 @@ from app.logging_conf import get_logger, shorten
 
 log = get_logger("agent.core")
 
-# 兼容两种模板键：system_prompt / planning / final_answer
+# 计划步骤的 end 标记：部分模型不会遵守 stop_sequence，落库前再兜底清一次
+END_PLAN_TAG = "<end_plan>"
+
+# 兼容两种模板键：system_prompt / planning / managed_agent / final_answer
 EMPTY_TEMPLATES: dict[str, Any] = {
     "system_prompt": "",
     "planning": {
@@ -98,6 +107,7 @@ EMPTY_TEMPLATES: dict[str, Any] = {
         "update_plan_pre_messages": "",
         "update_plan_post_messages": "",
     },
+    "managed_agent": {"task": "", "report": ""},
     "final_answer": {"pre_messages": "", "post_messages": ""},
 }
 
@@ -118,6 +128,10 @@ class MultiStepAgent(ABC):
         max_steps:          最大步数（护栏，防死循环）
         step_callbacks:     每步结束后的回调（日志/落库/审计）
         planning_interval:  每隔几步插入一次计划（None 表示不做计划）
+        managed_agents:     可以委派的子 Agent（深度固定为 1，见 `managed.py`）
+        delegation_limits:  委派预算（次数 / 子步数 / 墙钟）；默认 2 次 / 3 步 / 90s
+        provide_run_summary: 子 Agent 报告后是否附一段工作摘要（便于父层复核）
+        name / description:  作为「子 Agent」被委派时必填（description 决定何时被调用）
         final_answer_checks: 提交答案前的校验函数列表
     """
 
@@ -130,6 +144,9 @@ class MultiStepAgent(ABC):
         max_steps: int = 8,
         step_callbacks: list | dict | None = None,
         planning_interval: int | None = None,
+        managed_agents: list["MultiStepAgent"] | None = None,
+        delegation_limits: DelegationLimits | None = None,
+        provide_run_summary: bool = True,
         name: str | None = None,
         description: str | None = None,
         final_answer_checks: list | None = None,
@@ -139,23 +156,43 @@ class MultiStepAgent(ABC):
         self.prompt_templates = prompt_templates or EMPTY_TEMPLATES
         self.max_steps = max_steps
         self.step_number = 0
-        self.planning_interval = planning_interval
+        # 0 与 None 都表示「不做计划」；避免 0 落到取模运算里（ZeroDivisionError）
+        self.planning_interval = planning_interval or None
+        if self.planning_interval is not None:
+            planning_templates = (self.prompt_templates.get("planning") or {})
+            if not planning_templates.get("initial_plan"):
+                raise ValueError(
+                    "开启 planning_interval 需要 prompt_templates['planning'] 的 initial_plan / "
+                    "update_plan_* 模板；请用 build_prompt_templates() 生成模板"
+                )
         self.state: dict[str, Any] = {}
-        self.name = name
+        self.name = self._validate_name(name)
         self.description = description
         self.instructions = instructions
         self.final_answer_checks = final_answer_checks or []
         self.task: str | None = None
+        self.delegation_limits = delegation_limits or DelegationLimits()
+        self.provide_run_summary = provide_run_summary
+        # 每次 run() 会重建；这里是给「构造完就想看预算」的场景一个初始值
+        self._delegation_budget = DelegationBudget(self.delegation_limits)
 
         self._setup_tools(tools)
+        # 子 Agent 必须在 tools 之后装配：名字唯一性要同时看工具名、子 Agent 名与自身 name
+        self._setup_managed_agents(managed_agents)
 
-        # system prompt 依赖 tools / instructions，所以必须放在 _setup_tools 之后
+        # system prompt 依赖 tools / managed_agents / instructions，必须放在装配之后
         self.memory = AgentMemory(self.system_prompt)
 
         self.step_callbacks = CallbackRegistry()
         self._setup_step_callbacks(step_callbacks)
 
     # ---------------- 初始化 ----------------
+
+    @staticmethod
+    def _validate_name(name: str | None) -> str | None:
+        if name is not None and not is_valid_name(name):
+            raise ValueError(f"Agent 名称 {name!r} 必须是合法的 Python 标识符（CodeAgent 会把它当函数名）")
+        return name
 
     def _setup_tools(self, tools: list[Tool]):
         """注册工具并要求名字唯一；final_answer 永远存在。"""
@@ -166,6 +203,57 @@ class MultiStepAgent(ABC):
             raise ValueError(f"工具名必须唯一，检测到重复: {names}")
         self.tools: dict[str, Tool] = {tool.name: tool for tool in tools}
         self.tools.setdefault("final_answer", FinalAnswerTool())
+
+    def _setup_managed_agents(self, managed_agents: list["MultiStepAgent"] | None):
+        """
+        把子 Agent 装配成工具。
+
+        校验四件事（对应 smolagents 的 `_setup_managed_agents` +
+        `_validate_tools_and_managed_agents`，再补一条深度限制）：
+          1. 元素必须是 MultiStepAgent；
+          2. 必须有 name + description，且 name 是合法标识符；
+          3. 名字在「工具 / 子 Agent / 自身 name」里不能重复；
+          4. 深度只能是 1：子 Agent 自己不能再持有 managed_agents。
+        """
+        self.managed_agents: dict[str, "MultiStepAgent"] = {}
+        self.managed_agent_tools: dict[str, ManagedAgentTool] = {}
+
+        if not managed_agents:
+            return
+
+        templates = self.prompt_templates.get("managed_agent") or {}
+        if not templates.get("task") or not templates.get("report"):
+            raise ValueError(
+                "启用 managed_agents 需要 prompt_templates['managed_agent'] 的 task/report 模板；"
+                "请用 build_prompt_templates() 生成模板"
+            )
+
+        for agent in managed_agents:
+            if not isinstance(agent, MultiStepAgent):
+                raise TypeError("managed_agents 里的元素必须是 MultiStepAgent 实例")
+            if not agent.name or not agent.description:
+                raise ValueError(f"子 Agent 必须同时提供 name 与 description：{agent!r}")
+            if getattr(agent, "managed_agents", None):
+                raise ValueError(
+                    f"不支持多层委派：子 Agent {agent.name!r} 自己又持有 managed_agents"
+                )
+            duplicated = agent.name in self.tools or agent.name in self.managed_agents
+            if duplicated or agent.name == self.name:
+                raise ValueError(
+                    f"工具名 / 子 Agent 名 / Agent 自身 name 必须唯一，重复：{agent.name!r}"
+                )
+
+            self.managed_agents[agent.name] = agent
+            self.managed_agent_tools[agent.name] = ManagedAgentTool(
+                agent=agent,
+                task_template=templates["task"],
+                report_template=templates["report"],
+                budget_provider=lambda: self._delegation_budget,
+                provide_run_summary=self.provide_run_summary,
+            )
+            log.info("子 Agent 已装配: %s（预算 最多 %d 次 / 子 Agent %d 步 / %ds）",
+                     agent.name, self.delegation_limits.max_delegations,
+                     self.delegation_limits.max_child_steps, self.delegation_limits.timeout_seconds)
 
     def _setup_step_callbacks(self, step_callbacks):
         if not step_callbacks:
@@ -216,6 +304,8 @@ class MultiStepAgent(ABC):
         """
         max_steps = max_steps or self.max_steps
         self.task = task
+        # 委派预算是「每次运行」的：重置，避免上一轮用掉的次数影响这一轮
+        self._delegation_budget = DelegationBudget(self.delegation_limits)
 
         if additional_args:
             self.state.update(additional_args)
@@ -267,8 +357,13 @@ class MultiStepAgent(ABC):
             if self.planning_interval is not None and (
                 self.step_number == 1 or (self.step_number - 1) % self.planning_interval == 0
             ):
-                plan_step = self._make_planning_step(task, is_first_step=self.step_number == 1)
+                # 上游的判据是「Memory 里是否只有 TaskStep」，而不是 step_number == 1：
+                # 这样 `run(reset=False)` 的第二次运行会走「更新计划」而不是重发首轮计划。
+                is_first_step = len(self.memory.steps) == 1
+                plan_step = self._make_planning_step(task, is_first_step=is_first_step)
                 yield plan_step
+                # 计划步骤也要过回调：落库/审计/前端步骤树都挂在这里
+                self._finalize_step(plan_step)
                 self.memory.add(plan_step)
 
             # ---- 2) 动作步骤 ----
@@ -380,8 +475,9 @@ class MultiStepAgent(ABC):
                 )
             )
 
-        plan_message = self.model.generate(input_messages, stop_sequences=["<end_plan>"])
-        plan_text = plan_message.to_text()
+        plan_message = self.model.generate(input_messages, stop_sequences=[END_PLAN_TAG])
+        # 不是所有模型都老老实实遵守 stop_sequence，落库前再清一次标记
+        plan_text = plan_message.to_text().replace(END_PLAN_TAG, "").strip()
 
         if is_first_step:
             plan = f"任务事实与行动计划：\n```\n{plan_text}\n```"
@@ -402,6 +498,7 @@ class MultiStepAgent(ABC):
         return {
             "task": task,
             "tools": self.tools,
+            "managed_agents": self.managed_agent_tools,
             "authorized_imports": getattr(self, "authorized_imports", []),
             "code_block_opening_tag": tags[0],
             "code_block_closing_tag": tags[-1],
@@ -443,14 +540,25 @@ class MultiStepAgent(ABC):
 
     # ---------------- 工具执行（两种 Agent 共用的部分） ----------------
 
-    def execute_tool_call(self, tool_name: str, arguments: Any) -> Any:
-        """按名字执行工具；参数校验失败与执行失败分别抛不同异常。"""
-        if tool_name not in self.tools:
-            raise AgentToolExecutionError(
-                f"未知工具 {tool_name}，可用工具: {', '.join(self.tools)}"
-            )
+    @property
+    def tools_and_managed_agents(self) -> list[Tool]:
+        """
+        交给模型「可调用」的全部函数：普通工具 + 子 Agent 工具。
 
-        tool = self.tools[tool_name]
+        - ToolCallingAgent：转成 function calling 的 JSON Schema；
+        - CodeAgent：注入执行器命名空间，当普通函数调用。
+        """
+        return list(self.tools.values()) + list(self.managed_agent_tools.values())
+
+    def execute_tool_call(self, tool_name: str, arguments: Any) -> Any:
+        """按名字执行工具（或子 Agent）；参数校验失败与执行失败分别抛不同异常。"""
+        tool = self.tools.get(tool_name) or self.managed_agent_tools.get(tool_name)
+        if tool is None:
+            available = ", ".join(self.tools)
+            delegates = ", ".join(self.managed_agent_tools) or "无"
+            raise AgentToolExecutionError(
+                f"未知工具 {tool_name}，可用工具: {available}；可用子 Agent: {delegates}"
+            )
 
         try:
             validate_tool_arguments(tool, arguments)
@@ -488,6 +596,17 @@ class ToolCallingAgent(MultiStepAgent):
 
     第 3 级看起来「不严谨」，但对 DeepSeek 很必要：它经常在该调 final_answer 的
     时候直接给出答案，硬报错只会白白多烧几轮。开关是 `allow_text_final_answer`。
+
+    ### 工具并发（可选，默认关闭）
+
+    同一轮模型给出多个 `tool_calls` 时，`parallel_tools=True` 会把**普通工具**放进
+    线程池并行执行（`parallel_max` 控制并发上限）。三条边界：
+
+      - `final_answer` 必须独占一轮，混用时在执行前直接拒绝；
+      - 子 Agent 要把每一步包成 `SubAgentEvent` 从主线程透传，v1 仍走串行
+        （只要这一轮混了子 Agent，整轮退回串行）；
+      - 事件（`ToolOutput`）按**完成顺序**到达，但写回记忆的 observations 按
+        **调用顺序**拼接，保证下一轮 prompt 可复现、基准可对比。
     """
 
     def __init__(
@@ -496,9 +615,15 @@ class ToolCallingAgent(MultiStepAgent):
         model: Model,
         prompt_templates: dict[str, Any] | None = None,
         allow_text_final_answer: bool = True,
+        parallel_tools: bool = False,
+        parallel_max: int = 3,
         **kwargs,
     ):
         self.allow_text_final_answer = allow_text_final_answer
+        # 同一轮多个工具是否并行。这里是内核层，不直接读 Config：
+        # 由 runtime.build_engine() 把配置注入，离线测试可以直接构造。
+        self.parallel_tools = bool(parallel_tools)
+        self.parallel_max = max(1, int(parallel_max))
         super().__init__(
             tools=tools,
             model=model,
@@ -511,6 +636,7 @@ class ToolCallingAgent(MultiStepAgent):
             self.prompt_templates["system_prompt"],
             variables={
                 "tools": self.tools,
+                "managed_agents": self.managed_agent_tools,
                 "custom_instructions": self.instructions,
             },
         )
@@ -519,12 +645,12 @@ class ToolCallingAgent(MultiStepAgent):
         input_messages = self.write_memory_to_messages()
         memory_step.model_input_messages = input_messages
 
-        # ---- 1) 调模型（带工具 schema）----
+        # ---- 1) 调模型（带工具 schema；子 Agent 也是工具）----
         try:
             chat_message = self.model.generate(
                 input_messages,
                 stop_sequences=["Observation:"],
-                tools_to_call_from=list(self.tools.values()),
+                tools_to_call_from=self.tools_and_managed_agents,
             )
         except AgentGenerationError:
             raise
@@ -554,61 +680,154 @@ class ToolCallingAgent(MultiStepAgent):
                     chat_tool_call.function.arguments
                 )
 
-        # ---- 3) 执行工具 ----
-        final_answer = None
-        got_final_answer = False
-        observations: list[str] = []
-        memory_step.tool_calls = []
-
-        for chat_tool_call in chat_message.tool_calls:
-            tool_call = ToolCall(
+        # ---- 3) 执行工具（可并行）----
+        #
+        # 事件契约保持不变：先 yield 每个 ToolCall（让前端知道这一步打算调什么），
+        # 再 yield 每个 ToolOutput。并行时 ToolOutput 按**完成顺序**到达，
+        # 但写回 memory 的 observations 仍按**模型给的调用顺序**拼接——
+        # 这样下一轮 prompt 与串行时完全一致，只有 UI 的到达顺序变了。
+        tool_calls = [
+            ToolCall(
                 name=chat_tool_call.function.name,
                 arguments=chat_tool_call.function.arguments,
-                id=chat_tool_call.id,
+                # 少数模型不给 id，用「步号 + 序号」兜底，避免并行时字典键撞车
+                id=chat_tool_call.id or f"call_{memory_step.step_number}_{index}",
             )
-            # 先登记再执行：即使执行抛错，记忆里也能看到「它当时想调什么」
-            memory_step.tool_calls.append(tool_call)
+            for index, chat_tool_call in enumerate(chat_message.tool_calls, start=1)
+        ]
+        # 先登记再执行：即使执行抛错，记忆里也能看到「它当时想调什么」
+        memory_step.tool_calls = list(tool_calls)
+
+        # final_answer 必须独占一轮：在**执行之前**拒绝，
+        # 否则并行时它会被丢进线程池，和别的工具一起跑（顺序不可控）。
+        if len(tool_calls) > 1 and any(call.name == "final_answer" for call in tool_calls):
+            raise AgentExecutionError(
+                "如果要给出最终答案，请不要在同一步调用其它工具，只调用 final_answer。"
+            )
+
+        for tool_call in tool_calls:
             yield tool_call
 
-            started = time.perf_counter()
-            try:
-                result = self.execute_tool_call(tool_call.name, tool_call.arguments)
-                observation = str(result).strip()
-            except AgentError:
-                # 工具层面的错误同样写回记忆（ActionStep.error 会渲染成 Error: 消息）
-                memory_step.observations = "\n".join(o for o in observations if o).rstrip("\n") or None
-                raise
+        results: dict[str, Any] = {}
+        observations: dict[str, str] = {}
+        try:
+            if self._should_parallelize(tool_calls):
+                yield from self._execute_tool_calls_parallel(tool_calls, results, observations)
+            else:
+                yield from self._execute_tool_calls_sequential(tool_calls, results, observations)
+        except AgentError:
+            # 与串行语义一致：把已完成的部分写进记忆，再交给上层回灌给模型
+            memory_step.observations = _join_observations(tool_calls, observations)
+            raise
 
-            elapsed_ms = (time.perf_counter() - started) * 1000
-            is_final = tool_call.name == "final_answer"
-            observations.append(observation)
+        memory_step.observations = _join_observations(tool_calls, observations)
 
-            log.info("工具 %s 返回 %d 字（%.0fms）",
-                     tool_call.name, len(observation), elapsed_ms)
-
-            yield ToolOutput(
-                id=tool_call.id,
-                output=result,
-                is_final_answer=is_final,
-                observation=observation,
-                tool_call=tool_call,
-            )
-
-            if is_final:
-                if len(chat_message.tool_calls) > 1:
-                    raise AgentExecutionError(
-                        "如果要给出最终答案，请不要在同一步调用其它工具，只调用 final_answer。"
-                    )
-                final_answer = result
-                got_final_answer = True
-
-        memory_step.observations = "\n".join(o for o in observations if o).rstrip("\n") or None
-
-        if got_final_answer:
+        final_call = next((call for call in tool_calls if call.name == "final_answer"), None)
+        if final_call is not None:
+            final_answer = results.get(final_call.id)
             memory_step.action_output = final_answer
             yield ActionOutput(output=final_answer, is_final_answer=True)
         else:
             yield ActionOutput(output=None, is_final_answer=False)
+
+    # ---------------- 工具执行：串行 / 并行 ----------------
+
+    def _should_parallelize(self, tool_calls: list[ToolCall]) -> bool:
+        """
+        这一轮能不能并行：开关、数量、以及「每个调用是否都被明确标记为可并行」。
+
+        判定是**全有或全无**的：只要有一个调用不满足条件，整轮退回串行。
+        这样语义最简单，也不会出现「一半并行一半串行、事件顺序无法解释」的情况。
+        """
+        if not self.parallel_tools or self.parallel_max <= 1 or len(tool_calls) < 2:
+            return False
+        # 子 Agent 的每一步要包成 SubAgentEvent 从主线程透传，
+        # 跨线程转发需要事件队列（二期）；只要混了一个子 Agent，整轮退回串行
+        if any(call.name in self.managed_agent_tools for call in tool_calls):
+            return False
+        # final_answer 已在上游要求独占，这里再兜一层
+        if any(call.name == "final_answer" for call in tool_calls):
+            return False
+        # 核心规则：工具必须显式声明 parallel_safe（默认 False），
+        # 新增工具不标记就永远不会被并行执行。
+        return all(
+            getattr(self.tools.get(call.name), "parallel_safe", False)
+            for call in tool_calls
+        )
+
+    def _execute_tool_calls_sequential(self, tool_calls, results, observations):
+        """原有行为：按模型给的顺序逐个执行，子 Agent 事件当场透传。"""
+        for tool_call in tool_calls:
+            started = time.perf_counter()
+            delegated = self.managed_agent_tools.get(tool_call.name)
+            if delegated is not None:
+                # 子 Agent：把它自己的每一步包成 SubAgentEvent 透传给父层，
+                # 结束时用 last_report 当 observation（失败/预算不足也会给报告）
+                for sub_event in delegated.run_stream(tool_call.arguments):
+                    yield sub_event
+                result = delegated.last_report or ""
+            else:
+                result = self.execute_tool_call(tool_call.name, tool_call.arguments)
+
+            observation = str(result).strip()
+            results[tool_call.id] = result
+            observations[tool_call.id] = observation
+
+            log.info("%s %s 返回 %d 字（%.0fms）",
+                     "子 Agent" if delegated is not None else "工具",
+                     tool_call.name, len(observation), (time.perf_counter() - started) * 1000)
+
+            yield ToolOutput(
+                id=tool_call.id,
+                output=result,
+                is_final_answer=tool_call.name == "final_answer",
+                observation=observation,
+                tool_call=tool_call,
+            )
+
+    def _execute_tool_calls_parallel(self, tool_calls, results, observations):
+        """
+        并行执行同一轮的多个**普通工具**（子 Agent / final_answer 不会走到这里）。
+
+        - 完成顺序即事件顺序：谁先返回谁先推给前端；
+        - 异常语义与串行一致：任一工具抛 AgentError 就中断本轮，
+          已完成的结果保留在 memory 里，未开始的任务被取消；
+        - 线程上限 = min(调用数, parallel_max)，避免请求数 × 工具数把线程打爆。
+        """
+        started = time.perf_counter()
+        pool = ThreadPoolExecutor(
+            max_workers=min(len(tool_calls), self.parallel_max),
+            thread_name_prefix="tool",
+        )
+        try:
+            futures = {}
+            for call in tool_calls:
+                # 复制当前上下文再提交：请求 id 等 ContextVar 才不会在工作线程里丢失。
+                # 这一手是照 smolagents 抄的（agents.py:1429 `copy_context()`），
+                # 否则并行工具的日志会全部挂到 rid="-" 上，排查时分不清是哪次请求。
+                ctx = copy_context()
+                futures[pool.submit(ctx.run, self.execute_tool_call, call.name, call.arguments)] = call
+            for future in as_completed(futures):
+                tool_call = futures[future]
+                result = future.result()          # AgentError 会在这里重新抛出
+                observation = str(result).strip()
+                results[tool_call.id] = result
+                observations[tool_call.id] = observation
+
+                log.info("工具 %s 返回 %d 字（并行完成，整轮已耗时 %.0fms）",
+                         tool_call.name, len(observation),
+                         (time.perf_counter() - started) * 1000)
+
+                yield ToolOutput(
+                    id=tool_call.id,
+                    output=result,
+                    is_final_answer=False,       # 并行批次里不可能有 final_answer
+                    observation=observation,
+                    tool_call=tool_call,
+                )
+        finally:
+            # 出错时取消还没开始的任务；已经在跑的工具无法强杀，只能等它自己结束
+            pool.shutdown(wait=True, cancel_futures=True)
 
     def _parse_or_fallback(self, chat_message: ChatMessage, memory_step: ActionStep):
         """
@@ -699,6 +918,18 @@ class CodeAgent(MultiStepAgent):
             **kwargs,
         )
 
+        # 委派是「一次代码调用里套一整轮子 Agent 运行」，会远超单步代码的 15s 超时。
+        # 这里把代码步超时提升到委派预算的墙钟上限，否则子 Agent 跑到一半就会被
+        # 执行器判超时（而工作线程还杀不掉，只会重复烧 token）。
+        if self.managed_agents and timeout_seconds is not None:
+            delegated_timeout = self.delegation_limits.timeout_seconds
+            if timeout_seconds < delegated_timeout:
+                log.warning(
+                    "CodeAgent 启用了子 Agent：代码步超时从 %ss 提升到 %ss（否则委派会被截断）",
+                    timeout_seconds, delegated_timeout,
+                )
+                timeout_seconds = delegated_timeout
+
         self.python_executor = executor or LocalPythonExecutor(
             additional_authorized_imports=self.additional_authorized_imports,
             max_print_outputs_length=max_print_outputs_length,
@@ -712,6 +943,7 @@ class CodeAgent(MultiStepAgent):
             self.prompt_templates["system_prompt"],
             variables={
                 "tools": self.tools,
+                "managed_agents": self.managed_agent_tools,
                 "authorized_imports": (
                     "任意模块" if "*" in self.authorized_imports else str(list(self.authorized_imports))
                 ),
@@ -722,8 +954,10 @@ class CodeAgent(MultiStepAgent):
         )
 
     def _inject_executor_state(self):
-        """把工具与预置变量送进执行器（每轮都重送，避免工具列表变化后失效）。"""
-        self.python_executor.send_tools({name: tool for name, tool in self.tools.items()})
+        """把工具（含子 Agent）与预置变量送进执行器（每轮都重送，避免列表变化后失效）。"""
+        self.python_executor.send_tools(
+            {**self.tools, **self.managed_agent_tools}
+        )
         self.python_executor.send_variables(self.state)
 
     # ---- 单步 ----
@@ -810,6 +1044,18 @@ class CodeAgent(MultiStepAgent):
 # ==============================================================
 #  工具函数
 # ==============================================================
+
+def _join_observations(tool_calls: list[ToolCall], observations: dict[str, str]) -> str | None:
+    """
+    按「模型给的调用顺序」拼接观测结果。
+
+    并行执行时 ToolOutput 按完成顺序到达，但写回记忆必须按调用顺序：
+    否则同一个任务换个线程调度就得到不同的 prompt，既不可复现也会干扰基准对比。
+    """
+    parts = [observations[call.id] for call in tool_calls
+             if call.id in observations and observations[call.id]]
+    return "\n".join(parts).rstrip("\n") or None
+
 
 def _thought_part(text: str, code_block_tags: tuple[str, str]) -> str:
     """

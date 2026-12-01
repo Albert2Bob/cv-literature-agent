@@ -44,7 +44,7 @@ def _env_bool(key: str, default: bool) -> bool:
 
 
 class Config:
-    """中央配置：LLM / MySQL / Redis / JWT / 服务端口。"""
+    """中央配置：LLM / PostgreSQL / Redis / JWT / 服务端口。"""
 
     # ---------- LLM（DeepSeek，OpenAI 兼容接口） ----------
     DEEPSEEK_API_KEY = _env("DEEPSEEK_API_KEY", "")
@@ -55,12 +55,26 @@ class Config:
     SYSTEM_NAME = _env("SYSTEM_NAME", "AI-RESEARCH")
     SYSTEM_TITLE = "AI 科研问答系统"
 
-    # ---------- MySQL ----------
-    MYSQL_HOST = _env("MYSQL_HOST", "127.0.0.1")
-    MYSQL_PORT = _env_int("MYSQL_PORT", 3306)
-    MYSQL_USER = _env("MYSQL_USER", "root")
-    MYSQL_PASSWORD = _env("MYSQL_PASSWORD", "")
-    MYSQL_DB = _env("MYSQL_DB", "lsb_agent_db")
+    # ---------- PostgreSQL ----------
+    PG_HOST = _env("PG_HOST", "127.0.0.1")
+    PG_PORT = _env_int("PG_PORT", 5432)
+    PG_USER = _env("PG_USER", "lsb_agent")
+    PG_PASSWORD = _env("PG_PASSWORD", "")
+    PG_DB = _env("PG_DB", "lsb_agent_db")
+    # prefer：优先 SSL，服务端未开启时自动回退明文（本地开发默认）
+    PG_SSLMODE = _env("PG_SSLMODE", "prefer")
+    PG_CONNECT_TIMEOUT = _env_int("PG_CONNECT_TIMEOUT", 5)
+    # 连接级时区：时间列本身是无时区 timestamp，靠它保证 LOCALTIMESTAMP
+    # 与旧 MySQL DATETIME 的本地时间语义一致
+    PG_TIMEZONE = _env("PG_TIMEZONE", "Asia/Shanghai")
+
+    # ---------- PostgreSQL 连接池 ----------
+    # 进程内连接池：min 预热、max 上限、timeout 为等待借出连接的最长秒数
+    PG_POOL_MIN = _env_int("PG_POOL_MIN", 1)
+    PG_POOL_MAX = _env_int("PG_POOL_MAX", 10)
+    PG_POOL_TIMEOUT = _env_int("PG_POOL_TIMEOUT", 5)
+    PG_POOL_MAX_IDLE = _env_int("PG_POOL_MAX_IDLE", 300)
+    PG_POOL_MAX_LIFETIME = _env_int("PG_POOL_MAX_LIFETIME", 3600)
 
     # ---------- Redis（登录会话） ----------
     REDIS_URL = _env("REDIS_URL", "redis://127.0.0.1:6379/0")
@@ -86,6 +100,14 @@ class Config:
     # 每隔几步插入一次计划；0 表示关闭
     AGENT_PLANNING_INTERVAL = _env_int("AGENT_PLANNING_INTERVAL", 0)
 
+    # ---------- managed agents（深度=1 的子 Agent 委派） ----------
+    # 是否允许主 Agent 把任务委派给子 Agent（关闭后所有工具都留在主 Agent）
+    AGENT_MANAGED_AGENTS = _env_bool("AGENT_MANAGED_AGENTS", True)
+    # 一次运行最多委派几次 / 每个子 Agent 最多几步 / 整轮委派的总墙钟（秒）
+    AGENT_DELEGATION_MAX = _env_int("AGENT_DELEGATION_MAX", 2)
+    AGENT_DELEGATION_STEPS = _env_int("AGENT_DELEGATION_STEPS", 3)
+    AGENT_DELEGATION_TIMEOUT = _env_int("AGENT_DELEGATION_TIMEOUT", 90)
+
     # ---------- CodeAgent 的代码执行 ----------
     # 是否允许 code 引擎运行（关闭后 /api/ai/engine/chat?engine=code 会返回 403）
     AGENT_CODE_EXEC = _env_bool("AGENT_CODE_EXEC", True)
@@ -97,6 +119,14 @@ class Config:
         for module in _env("AGENT_CODE_IMPORTS", "").split(",")
         if module.strip()
     ]
+
+    # ---------- 工具并发（仅 tool_calling 引擎与它的检索子 Agent） ----------
+    # 同一轮里模型给出多个 tool_calls 时是否并行执行。
+    # 默认关闭：并发会改变 [STEP] 事件的到达顺序（按完成顺序而不是调用顺序），
+    # 先按开关灰度，验证收益与稳定性后再默认打开。
+    AGENT_PARALLEL_TOOLS = _env_bool("AGENT_PARALLEL_TOOLS", False)
+    # 单轮最多同时跑几个工具（上限，防止「请求数 × 工具数」把线程打爆）
+    AGENT_PARALLEL_MAX = _env_int("AGENT_PARALLEL_MAX", 3)
 
     # ---------- 日志 ----------
     # 控制台等级：DEBUG / INFO / SUCCESS / WARNING / ERROR / CRITICAL
@@ -111,21 +141,29 @@ class Config:
     # ---------- 路径 ----------
     BACKEND_DIR = _BACKEND_DIR
     DOCUMENTS_DIR = os.path.join(_BACKEND_DIR, "documents")
-    CHROMA_DIR = os.path.join(_BACKEND_DIR, "chroma_db")
     SKILLS_DIR = os.path.join(_BACKEND_DIR, "skills")
 
     @classmethod
-    def mysql_kwargs(cls) -> dict:
-        """供 pymysql.connect(**kwargs) 直接展开使用的连接参数。"""
+    def pg_kwargs(cls) -> dict:
+        """供 psycopg.connect(**kwargs) 直接展开使用的连接参数。"""
         return {
-            "host": cls.MYSQL_HOST,
-            "port": cls.MYSQL_PORT,
-            "user": cls.MYSQL_USER,
-            "password": cls.MYSQL_PASSWORD,
-            "database": cls.MYSQL_DB,
-            "charset": "utf8mb4",
-            "cursorclass": __import__("pymysql").cursors.DictCursor,
+            "host": cls.PG_HOST,
+            "port": cls.PG_PORT,
+            "user": cls.PG_USER,
+            "password": cls.PG_PASSWORD,
+            "dbname": cls.PG_DB,
+            "sslmode": cls.PG_SSLMODE,
+            "connect_timeout": cls.PG_CONNECT_TIMEOUT,
+            "application_name": "lsb-agent",
+            "options": f"-c TimeZone={cls.PG_TIMEZONE}",
         }
+
+    @classmethod
+    def pg_conninfo(cls) -> str:
+        """把 pg_kwargs 转成 libpq DSN，供 psycopg_pool.ConnectionPool 使用。"""
+        from psycopg.conninfo import make_conninfo
+
+        return make_conninfo(**cls.pg_kwargs())
 
     @classmethod
     def check(cls) -> list:
@@ -133,6 +171,8 @@ class Config:
         problems = []
         if not cls.DEEPSEEK_API_KEY:
             problems.append("DEEPSEEK_API_KEY 未配置，LLM 调用会失败（请在 .env 中填写）")
-        if not cls.MYSQL_PASSWORD:
-            problems.append("MYSQL_PASSWORD 为空，若数据库已设密码请检查 .env")
+        if not cls.PG_PASSWORD:
+            problems.append("PG_PASSWORD 为空，若数据库已设密码请检查 .env")
+        if cls.PG_POOL_MIN < 0 or cls.PG_POOL_MAX < cls.PG_POOL_MIN:
+            problems.append("PG_POOL_MIN / PG_POOL_MAX 配置不合法")
         return problems
