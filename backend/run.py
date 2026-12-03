@@ -119,20 +119,21 @@ if __name__ == "__main__":
         "Chain 模式 -> 论文精读助手    Agent 模式 -> CV科研问答智能体",
         "引擎实验室 -> /engines（chain / react / tool_calling / code）",
         f"API   : http://localhost:{Config.BACKEND_PORT}",
-        f"DB    : {Config.MYSQL_USER}@{Config.MYSQL_HOST}:{Config.MYSQL_PORT}/{Config.MYSQL_DB}",
+        f"DB    : {Config.PG_USER}@{Config.PG_HOST}:{Config.PG_PORT}/{Config.PG_DB}",
         "Redis : 登录会话存储（连接信息已隐藏）",
         f"LLM   : {Config.DEEPSEEK_MODEL} @ {Config.DEEPSEEK_API_BASE}",
         f"Agent : 温度 {Config.AGENT_TEMPERATURE} / 最多 {Config.AGENT_MAX_STEPS} 步 / "
-        f"代码执行 {'开启' if Config.AGENT_CODE_EXEC else '关闭'}",
+        f"代码执行 {'开启' if Config.AGENT_CODE_EXEC else '关闭'} / "
+        f"计划 {'每 ' + str(Config.AGENT_PLANNING_INTERVAL) + ' 步' if Config.AGENT_PLANNING_INTERVAL else '关闭'} / "
+        f"委派 {'开启' if Config.AGENT_MANAGED_AGENTS else '关闭'}",
         f"密钥  : {mask_secret(Config.DEEPSEEK_API_KEY)}",
         f"日志  : 控制台 {Config.LOG_LEVEL} / 文件 {Config.LOG_DIR if Config.LOG_TO_FILE else '已关闭'}",
     ])
 
     # 关于 use_reloader：
     #   Flask debug 的自动重载会 fork 出第二个进程，两个进程都会执行 create_app()，
-    #   其中包含 RAG 知识库的启动同步。两个进程同时操作同一个 Chroma 持久化目录，
-    #   会让其中一个进程手里的集合句柄失效，报
-    #   "Collection [...] does not exist"。
+    #   其中包含 RAG 知识库的启动同步。多进程同时初始化会重复 embedding、
+    #   争用同一批切片写入，拖慢启动且没有必要。
     #   因此这里默认关闭重载（向量库初始化本身较重，重载收益也有限）。
     #   需要热重载时设环境变量 FLASK_USE_RELOADER=1。
     use_reloader = os.getenv("FLASK_USE_RELOADER", "0") == "1"

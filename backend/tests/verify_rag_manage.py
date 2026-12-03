@@ -3,16 +3,17 @@ RAG 文件管理接口验证脚本
 ======================
 验证前端 views/RagDocuments.vue 所需的全套接口，重点确认「一次解析 → 两次保存」：
 
-    MySQL  rag_documents / rag_chunks
-    Chroma 向量集合 lsb_rag_documents
+    PostgreSQL  rag_documents / rag_chunks
+    PostgreSQL  rag_documents / rag_chunks（正文 + embedding）
+    pgvector    余弦相似度检索
 
 覆盖用例：
   1. 列表接口返回结构符合前端 normalizeDocument 的取值
-  2. 新建文档（JSON）→ MySQL 有记录 + 切片有明细 + 向量库可检索
+  2. 新建文档（JSON）→ PostgreSQL 有记录 + 切片有明细 + 向量库可检索
   3. 上传 .md / .txt / .docx 文件 → 解析→双写
   4. 查看单个文档（含全文）与切片明细
   5. 覆盖同名文档 → 切片数更新、不产生重复向量
-  6. 删除文档 → MySQL 记录与向量库同时清除，检索不再命中
+  6. 删除文档 → PostgreSQL 记录与向量库同时清除，检索不再命中
   7. 一致性自检 /status 与全量重建 /rebuild
 
 用法：
@@ -27,7 +28,7 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-BASE = "http://localhost:8124/api"
+BASE = "http://127.0.0.1:8124/api"
 USERNAME = "rag_admin"
 PASSWORD = "cv123456"
 
@@ -165,14 +166,14 @@ def main() -> int:
     check("返回 chunk_count > 0", (res.get("data") or {}).get("chunk_count", 0) > 0,
           f"chunk_count={(res.get('data') or {}).get('chunk_count')}")
 
-    # 校验 MySQL 侧
+    # 校验 PostgreSQL 侧
     res_get = httpx.get(f"{BASE}/rag/documents/{name}", headers=headers, timeout=30).json()
     doc = res_get.get("data") or {}
-    check("MySQL 能取到文档全文", doc.get("content", "").startswith("# 注意力机制速查"),
+    check("PostgreSQL 能取到文档全文", doc.get("content", "").startswith("# 注意力机制速查"),
           f"长度 {len(doc.get('content') or '')}")
     res_chunks = httpx.get(f"{BASE}/rag/documents/{name}/chunks", headers=headers, timeout=30).json()
     chunks = (res_chunks.get("data") or {}).get("items") or []
-    check("MySQL 存下了切片明细", len(chunks) > 0, f"{len(chunks)} 个切片")
+    check("PostgreSQL 存下了切片明细", len(chunks) > 0, f"{len(chunks)} 个切片")
     if chunks:
         print(f"    切片1: index={chunks[0]['index']} len={chunks[0]['length']} section={chunks[0]['section']!r}")
         check("切片字段符合前端 normalizeChunk",
@@ -259,11 +260,11 @@ def main() -> int:
     print("=" * 72)
     res = httpx.get(f"{BASE}/rag/status", headers=headers, timeout=60).json()
     st = res.get("data") or {}
-    print(f"  MySQL: {st.get('mysql_documents')} 文档 / {st.get('mysql_chunks')} 切片")
-    print(f"  Chroma: {st.get('vector_documents')} 文档 / {st.get('vector_chunks')} 切片")
-    print(f"  仅 MySQL 有: {st.get('only_in_mysql')}")
+    print(f"  PostgreSQL: {st.get('db_documents')} 文档 / {st.get('db_chunks')} 切片")
+    print(f"  pgvector: {st.get('vector_documents')} 文档 / {st.get('vector_chunks')} 切片")
+    print(f"  仅数据库有: {st.get('only_in_db')}")
     print(f"  仅向量库有: {st.get('only_in_vector')}")
-    check("MySQL 与向量库文档集合一致", st.get("consistent") is True)
+    check("数据库与向量库文档集合一致", st.get("consistent") is True)
 
     print("\n" + "=" * 72)
     print("【6】删除文档 → 两处存储同时清除")
@@ -276,13 +277,13 @@ def main() -> int:
 
     for target in created:
         r = httpx.get(f"{BASE}/rag/documents/{target}", headers=headers, timeout=30)
-        check(f"{target} 已在 MySQL 中消失", r.status_code == 404, f"HTTP {r.status_code}")
+        check(f"{target} 已在数据库中消失", r.status_code == 404, f"HTTP {r.status_code}")
 
     st2 = httpx.get(f"{BASE}/rag/status", headers=headers, timeout=60).json().get("data") or {}
     check("删除后两处仍一致", st2.get("consistent") is True)
     check("删除后回到基线（无测试文档残留）",
-          st2.get("mysql_documents") == len(baseline),
-          f"实际 {st2.get('mysql_documents')} 篇 / 基线 {len(baseline)} 篇")
+          st2.get("db_documents") == len(baseline),
+          f"实际 {st2.get('db_documents')} 篇 / 基线 {len(baseline)} 篇")
 
     res = httpx.get(f"{BASE}/rag/documents", headers=headers, timeout=30).json()
     left = (res.get("data") or {}).get("items") or []

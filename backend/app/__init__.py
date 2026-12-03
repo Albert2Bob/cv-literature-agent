@@ -54,8 +54,8 @@ def create_app():
 
     log.info("正在初始化 %s (%s)", Config.SYSTEM_TITLE, Config.SYSTEM_NAME)
     log.debug("配置详情: 后端端口=%s 数据库=%s@%s:%s/%s LLM=%s 日志级别=%s",
-              Config.BACKEND_PORT, Config.MYSQL_USER, Config.MYSQL_HOST,
-              Config.MYSQL_PORT, Config.MYSQL_DB, Config.DEEPSEEK_MODEL, Config.LOG_LEVEL)
+              Config.BACKEND_PORT, Config.PG_USER, Config.PG_HOST,
+              Config.PG_PORT, Config.PG_DB, Config.DEEPSEEK_MODEL, Config.LOG_LEVEL)
     log.debug("DeepSeek API Key: %s", mask_secret(Config.DEEPSEEK_API_KEY))
 
     # ---------- 启动自检 ----------
@@ -85,13 +85,16 @@ def create_app():
             init_chat_tables()
             init_rag_tables()
         log.success("数据库表初始化完成 "
-                    "(users / sessions / chat_messages / chat_summaries / rag_documents / rag_chunks)")
+                    "(users / sessions / chat_messages / chat_summaries / "
+                    "rag_documents / rag_chunks[embedding] / rag_index_meta)")
+        log.success("PostgreSQL 连接池: min=%s max=%s timeout=%ss",
+                    Config.PG_POOL_MIN, Config.PG_POOL_MAX, Config.PG_POOL_TIMEOUT)
     except Exception as exc:  # noqa: BLE001 - 启动期需吞掉任何连接异常
         log.critical("数据库初始化失败，服务仍会启动但持久化功能不可用: %s", exc)
 
-    # ---------- 同步 RAG 知识库（MySQL ↔ Chroma） ----------
-    # 首次启动会把 documents/ 里的存量 Markdown 导入 MySQL 并建向量库；
-    # 之后每次启动以 MySQL 为准，索引有效时只恢复内存索引不重算向量。
+    # ---------- 同步 RAG 知识库（PostgreSQL + pgvector） ----------
+    # 首次启动会把 documents/ 里的存量 Markdown 导入 PostgreSQL 并生成向量；
+    # 之后每次启动以 PostgreSQL 为准，索引有效时只恢复内存索引不重算向量。
     # 失败不阻断启动：检索时还会再尝试一次。
     try:
         with app.app_context():

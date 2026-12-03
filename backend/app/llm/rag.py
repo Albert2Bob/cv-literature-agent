@@ -1,30 +1,23 @@
 """
-RAG 检索管道 —— LangChain + Chroma + BM25 + Cross-Encoder 重排序
-==============================================================
+RAG 检索管道 —— PostgreSQL + pgvector + BM25 + Cross-Encoder 重排序
+==================================================================
 检索架构：
 
     用户查询
-      → [向量检索 (Chroma + BGE) + BM25 关键词检索]   双路召回
+      → [向量检索 (pgvector + BGE) + BM25 关键词检索]   双路召回
       → 动态加权 RRF 融合
       → Cross-Encoder 重排序
       → 输出 Top-K 参考片段
 
-本文件（阶段 4 已有）在「前端 RAG 文件管理」需求下做了三点改造：
-
-  1. **新增 per-document 增删能力**：`sync_document()` / `remove_document()`，
-     只动某个文档的切片，不需要全量重建（全量重建要重算全部 embedding，
-     在管理页面上每传一个文件就重建一次是不可接受的）。
-  2. **collection 名固定**：`Chroma(persist_directory=..., collection_name=...)`
-     才绑定到稳定的持久化目录，这样进程重启后能直接命中已有集合继续增量更新。
+  1. **文本与向量同库**：切片正文与 `embedding vector(512)` 都在
+     `rag_chunks`，由 `app/rag_store.py` 统一读写，不再维护外部向量库。
+  2. **per-document 增删**：只动某个文档的切片与向量，不做全量重建。
   3. **切分函数支持内存文本**：`split_text()` 可直接切分上传内容，
      不必先落盘成文件。
 
-向量库与 MySQL 的关系（由 app/rag_manager.py 统一编排）：
-    MySQL 存权威记录与切片原文；Chroma 存向量。一次解析 → 两次保存。
-
-本文件不做 MySQL 操作（避免分层混乱），只负责「文本 → 切片 → 向量」。
+本文件只负责「文本 → 切片 → embedding → 相似度检索」，
+持久化细节（事务、向量列、索引）由 app/rag_store.py 负责。
 """
-import json
 import os
 import threading
 import time
@@ -36,11 +29,12 @@ os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 from langchain.tools import tool
 from langchain.text_splitter import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
-from langchain_chroma import Chroma
 from langchain_community.retrievers import BM25Retriever
 from langchain_core.documents import Document as LCDocument
 from langchain_huggingface import HuggingFaceEmbeddings
 
+from app import rag_store
+from app.config import Config
 from app.logging_conf import get_logger, shorten
 
 log = get_logger("llm.rag")
@@ -48,19 +42,16 @@ log = get_logger("llm.rag")
 # ==============================
 #  路径与常量配置
 # ==============================
-BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DOCUMENTS_DIR = os.path.join(BACKEND_DIR, "documents")   # 兜底用的 Markdown 目录
-CHROMA_DIR = os.path.join(BACKEND_DIR, "chroma_db")      # Chroma 向量库持久化目录
-
-# 固定的 collection 名。必须固定，否则增量更新拿不到已有集合。
-COLLECTION_NAME = "lsb_rag_documents"
+BACKEND_DIR = Config.BACKEND_DIR
+DOCUMENTS_DIR = Config.DOCUMENTS_DIR                             # 兜底用的 Markdown 目录
 
 EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
+VECTOR_DIM = rag_store.VECTOR_DIM
 RERANKER_MODEL = "BAAI/bge-reranker-base"
 
-CHUNK_SIZE = 600        # 二次切分的块大小
-CHUNK_OVERLAP = 50      # 块间重叠
-LONG_CHUNK_THRESHOLD = 600   # 超过此长度才做二次切分
+CHUNK_SIZE = 200        # 二次切分的块大小
+CHUNK_OVERLAP = 20      # 块间重叠
+LONG_CHUNK_THRESHOLD = 200   # 超过此长度才做二次切分
 
 VECTOR_TOP_K = 10       # 向量检索召回数量
 BM25_TOP_K = 10         # BM25 召回数量
@@ -160,7 +151,7 @@ def list_disk_documents() -> List[dict]:
     """
     读取 documents/ 目录下的 Markdown 文件（兜底数据源）。
 
-    仅用于「向量库为空且 MySQL 也没有记录」时的首次初始化。
+    仅用于「向量库为空且 PostgreSQL 也没有记录」时的首次初始化。
     """
     from pathlib import Path
 
@@ -184,19 +175,12 @@ def list_disk_documents() -> List[dict]:
 
 # ── 兼容旧接口（早期版本用「文档目录指纹」判断是否重建索引） ──────────
 
-LEGACY_COLLECTION_NAME = "cv_research_rag"
-
-# 索引元信息标记：在集合里存一条特殊「文档」，用来判断集合是否已经建好、
-# 以及是用哪个 embedding 模型建的。有了它，进程重启时就不必重算全部向量。
-INDEX_MARKER_SOURCE = "__index_meta__"
-INDEX_MARKER_ID = "__index_meta__::0"
-
 
 def compute_documents_fingerprint(doc_dir: str = DOCUMENTS_DIR) -> str:
     """
     计算 documents/ 目录的指纹（文件名+大小+修改时间）。
 
-    保留此函数仅为兼容早期验证脚本；现行方案以 MySQL 记录为准，
+    保留此函数仅为兼容早期验证脚本；现行方案以 PostgreSQL 记录为准，
     不再依赖目录指纹判断是否重建。
     """
     from pathlib import Path
@@ -234,33 +218,31 @@ def load_and_split_documents(doc_dir: str = DOCUMENTS_DIR, verbose: bool = True)
 class RAGEngine:
     """
     RAG 引擎（单例）：
-      - Chroma 向量检索（BGE 中文小模型）
+      - PostgreSQL + pgvector 向量检索（BGE 中文小模型）
       - BM25 关键词检索（中文友好分词）
       - 加权 RRF 融合
       - Cross-Encoder 重排序（懒加载）
       - 支持按文档增量新增 / 删除
 
-    线程安全：所有会改动向量库或索引的操作都在 _write_lock 内串行执行。
+    线程安全：所有会改动内存索引或 BM25 的操作都在 _write_lock 内串行执行。
     """
 
     _instance = None
     _lock = threading.Lock()
 
     def __init__(self, verbose: bool = True):
-        os.makedirs(CHROMA_DIR, exist_ok=True)
         self.verbose = verbose
         self._write_lock = threading.RLock()
 
         # 文件名 → 该文档的切片（自己维护，删除时才能精确摘除）
         self._docs_by_source: Dict[str, List[LCDocument]] = {}
         self._bm25_retriever = None
-        self._vector_store = None
         self._embed_model = None
         self._reranker = None
 
         if verbose:
-            log.info("初始化 RAG 引擎: collection=%s dir=%s 嵌入模型=%s",
-                     COLLECTION_NAME, CHROMA_DIR, EMBEDDING_MODEL)
+            log.info("初始化 RAG 引擎: 向量存储=PostgreSQL/pgvector 嵌入模型=%s",
+                     EMBEDDING_MODEL)
 
     # ---------- 懒加载 ----------
 
@@ -276,16 +258,30 @@ class RAGEngine:
             log.success("Embedding 模型就绪，耗时 %.1fs", time.perf_counter() - started)
         return self._embed_model
 
-    def get_vector_store(self) -> Chroma:
-        """获取（必要时创建）绑定了固定 collection 的向量库句柄。"""
-        if self._vector_store is None:
-            log.info("绑定向量库 collection=%s dir=%s", COLLECTION_NAME, CHROMA_DIR)
-            self._vector_store = Chroma(
-                collection_name=COLLECTION_NAME,
-                embedding_function=self._get_embed_model(),
-                persist_directory=CHROMA_DIR,
-            )
-        return self._vector_store
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        """批量生成文档向量（归一化，供 pgvector 余弦检索）。"""
+        return self._get_embed_model().embed_documents(texts)
+
+    def embed_query(self, text: str) -> List[float]:
+        """生成查询向量。"""
+        return self._get_embed_model().embed_query(text)
+
+    def split_document(self, name: str, text: str) -> List[LCDocument]:
+        """切分文档（纯函数，不写库）。"""
+        return split_text(text, source=name)
+
+    def register_document(self, name: str, chunks: List[LCDocument]) -> None:
+        """把已写入 PostgreSQL 的切片登记到内存与 BM25。"""
+        with self._write_lock:
+            self._docs_by_source[name] = chunks
+            self._rebuild_bm25()
+
+    def forget_document(self, name: str) -> int:
+        """从内存与 BM25 移除文档，返回原切片数。"""
+        with self._write_lock:
+            removed = len(self._docs_by_source.pop(name, []))
+            self._rebuild_bm25()
+            return removed
 
     def _get_reranker(self):
         """懒加载 Cross-Encoder 重排序模型。"""
@@ -306,126 +302,41 @@ class RAGEngine:
     def _rebuild_bm25(self):
         """用当前全部切片重建 BM25 索引。"""
         all_docs = self.all_documents()
-        # 索引元信息标记不是真实文档，不进 BM25 语料
-        all_docs = [d for d in all_docs if d.metadata.get("source") != INDEX_MARKER_SOURCE]
         if all_docs:
             self._bm25_retriever = BM25Retriever.from_documents(all_docs, preprocess_func=tokenize)
             self._bm25_retriever.k = BM25_TOP_K
         else:
             self._bm25_retriever = None
 
-    def index_document(self, name: str, text: str) -> List[LCDocument]:
-        """
-        把一个文档的切片写入向量库（若该文档已存在则先摘除旧切片）。
-
-        Args:
-            name: 文件名，作为 source 与删除依据
-            text: 提取后的纯文本
-        Returns:
-            该文档新生成的切片列表
-        """
-        with self._write_lock:
-            store = self.get_vector_store()
-
-            # 先摘除该文档已有切片，避免重复入库
-            self._delete_from_store(store, name)
-
-            chunks = split_text(text, source=name)
-            if chunks:
-                ids = [f"{name}::{i}" for i in range(len(chunks))]
-                store.add_documents(documents=chunks, ids=ids)
-
-            self._docs_by_source[name] = chunks
-            self._rebuild_bm25()
-
-            log.success("文档已向量化: %s -> %d 个切片（BM25 语料 %d 条）",
-                        name, len(chunks), self.chunk_count())
-            return chunks
-
-    def _delete_from_store(self, store: Chroma, name: str) -> int:
-        """从向量库里删除某个文档的全部切片。返回删除条数。"""
-        try:
-            existing = store.get(where={"source": name})
-            ids = (existing or {}).get("ids") or []
-            if ids:
-                store.delete(ids=ids)
-            return len(ids)
-        except Exception as exc:  # noqa: BLE001
-            log.error("删除文档的向量失败: %s -> %s", name, exc, exc_info=True)
-            return 0
-
-    def remove_document(self, name: str) -> int:
-        """从向量库与内存索引中移除某个文档。返回移除的切片数。"""
-        with self._write_lock:
-            removed = self._delete_from_store(self.get_vector_store(), name)
-            self._docs_by_source.pop(name, None)
-            self._rebuild_bm25()
-            if removed:
-                log.success("文档向量已移除: %s -> %d 个切片", name, removed)
-            else:
-                log.warning("文档在向量库中无切片可移除（可能本就没建索引）: %s", name)
-            return removed
-
-    def clear_all(self) -> None:
-        """清空整个向量集合（全量重建用）。"""
-        with self._write_lock:
-            try:
-                self.get_vector_store().delete_collection()
-            except Exception:  # noqa: BLE001 - 集合不存在时忽略
-                pass
-            self._vector_store = None
-            self._docs_by_source = {}
-            self._bm25_retriever = None
-
     # ---------- 索引元信息标记 ----------
 
     def read_marker(self) -> Optional[dict]:
-        """
-        读取集合里的索引元信息标记。
-
-        Returns:
-            {"embedding_model":..., "chunks":...}；集合不存在或没有标记时返回 None
-        """
-        from langchain_core.documents import Document as _Doc
-
+        """读取 rag_index_meta；不存在或查询失败时返回 None。"""
         try:
-            got = self.get_vector_store().get(ids=[INDEX_MARKER_ID])
-        except Exception:  # noqa: BLE001 - 集合不存在时 get 会抛错
-            return None
-
-        docs = (got or {}).get("documents") or []
-        if not docs:
-            return None
-        try:
-            return json.loads(docs[0])
-        except (json.JSONDecodeError, TypeError):
+            return rag_store.get_index_meta()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("读取索引元信息失败: %s", exc)
             return None
 
     def write_marker(self, chunk_count: int) -> None:
-        """写入/更新索引元信息标记。"""
-        from langchain_core.documents import Document as _Doc
-
-        store = self.get_vector_store()
-        try:
-            store.delete(ids=[INDEX_MARKER_ID])
-        except Exception:  # noqa: BLE001
-            pass
-        store.add_documents(
-            documents=[_Doc(
-                page_content=json.dumps({
-                    "embedding_model": EMBEDDING_MODEL,
-                    "chunk_count": chunk_count,
-                    "collection": COLLECTION_NAME,
-                }, ensure_ascii=False),
-                metadata={"source": INDEX_MARKER_SOURCE, "marker": True},
-            )],
-            ids=[INDEX_MARKER_ID],
-        )
+        """写入/更新索引元信息（模型、维度、切片数）。"""
+        rag_store.upsert_index_meta(EMBEDDING_MODEL, VECTOR_DIM, chunk_count)
 
     def is_ready(self) -> bool:
-        """集合是否已建好且用的就是当前 embedding 模型（→ 无需重建）。"""
+        """索引元信息匹配当前模型/维度，且所有切片都有向量。"""
         marker = self.read_marker()
-        return bool(marker) and marker.get("embedding_model") == EMBEDDING_MODEL
+        if not marker:
+            return False
+        if marker.get("embedding_model") != EMBEDDING_MODEL:
+            return False
+        if marker.get("dimension") != VECTOR_DIM:
+            return False
+        try:
+            stats = rag_store.chunk_stats()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("检查向量完整性失败: %s", exc)
+            return False
+        return stats["total"] > 0 and stats["embedded"] == stats["total"]
 
     def load_from_pairs(self, pairs) -> int:
         """
@@ -450,31 +361,6 @@ class RAGEngine:
             if self.verbose:
                 log.info("从已有向量库载入内存索引: %d 个文档 / %d 个切片",
                          len(self._docs_by_source), total)
-            return total
-
-    def replace_from_documents(self, payload: List[dict]) -> int:
-        """
-        用给定文档集合**全量重建**向量库。
-
-        Args:
-            payload: [{"name":..., "content":...}, ...]
-        Returns:
-            入库的切片总数
-        """
-        with self._write_lock:
-            self.clear_all()
-            store = self.get_vector_store()
-            total = 0
-            for item in payload:
-                chunks = split_text(item["content"], source=item["name"])
-                if chunks:
-                    ids = [f"{item['name']}::{i}" for i in range(len(chunks))]
-                    store.add_documents(documents=chunks, ids=ids)
-                self._docs_by_source[item["name"]] = chunks
-                total += len(chunks)
-            self._rebuild_bm25()
-            self.write_marker(total)
-            log.success("向量库全量重建完成: %d 个文档 / %d 个切片", len(payload), total)
             return total
 
     # ---------- 查询 ----------
@@ -518,12 +404,27 @@ class RAGEngine:
         log.debug("RAG 检索开始: %r (限定文档=%s)", shorten(query_text, 60),
                   sources if sources else "全部")
 
-        # ---- 1. 向量检索 ----
+        # ---- 1. pgvector 向量检索 ----
         try:
-            search_kwargs = {"k": VECTOR_TOP_K}
-            if sources:
-                search_kwargs["filter"] = {"source": {"$in": list(sources)}}
-            vector_docs = self.get_vector_store().similarity_search(query_text, **search_kwargs)
+            query_vector = self.embed_query(query_text)
+            rows = rag_store.search_similar(
+                query_vector,
+                limit=VECTOR_TOP_K,
+                sources=list(sources) if sources else None,
+            )
+            vector_docs = [
+                LCDocument(
+                    page_content=row["content"],
+                    metadata={
+                        "source": row.get("source") or row["doc_name"],
+                        "问题标题": row.get("section") or "",
+                        "doc_name": row["doc_name"],
+                        "chunk_index": row["chunk_index"],
+                        "similarity": float(row.get("similarity") or 0.0),
+                    },
+                )
+                for row in rows
+            ]
         except Exception as exc:  # noqa: BLE001
             log.error("向量检索失败，本次将仅依赖 BM25: %s", exc, exc_info=True)
             vector_docs = []
@@ -639,7 +540,7 @@ __all__ = [
     "cv_rag_search", "RAG_TOOLS", "get_engine", "RAGEngine",
     "tokenize", "split_text", "list_disk_documents",
     "load_and_split_documents", "compute_documents_fingerprint",
-    "COLLECTION_NAME", "LEGACY_COLLECTION_NAME", "DOCUMENTS_DIR", "CHROMA_DIR",
+    "EMBEDDING_MODEL", "VECTOR_DIM", "DOCUMENTS_DIR",
 ]
 
 
