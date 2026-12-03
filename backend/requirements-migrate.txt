@@ -1,0 +1,8 @@
+# 仅数据迁移时使用；运行时不需要这两个旧驱动
+#   pip install -r requirements-migrate.txt
+-r requirements.txt
+
+# 从旧 MySQL 读取关系数据
+pymysql==1.1.2
+# 从旧 Chroma 读取切片向量
+chromadb==1.5.9
