@@ -1,4 +1,4 @@
-"""JWT + Redis 登录态的独立单元测试（无需真实 MySQL/Redis）。"""
+"""JWT + Redis 登录态的独立单元测试（无需真实 PostgreSQL/Redis）。"""
 import os
 import sys
 import time
