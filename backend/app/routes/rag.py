@@ -11,10 +11,10 @@ RAG 文件管理 API
     DELETE /api/rag/documents/<name>          删除文档
 
 另外提供两个运维接口：
-    POST   /api/rag/documents/<name>/refresh  按 MySQL 原文重建该文档索引
+    POST   /api/rag/documents/<name>/refresh  按数据库原文重建该文档索引
     POST   /api/rag/rebuild                   全量重建整个向量库
 
-写操作完成后都会同步刷新「向量库 + MySQL 记录」，并返回最新的文档视图，
+写操作完成后都会同步刷新「切片 + 向量」，并返回最新的文档视图，
 前端拿到响应即可直接刷新列表。
 
 鉴权：文件管理会改动共享知识库，因此要求登录（与 session 接口一致）。
@@ -25,6 +25,8 @@ from flask import Blueprint, jsonify, request
 from app import rag_manager, rag_store
 from app.auth import login_required
 from app.logging_conf import get_logger
+from app.parsers import ParseError, registry
+from app.services import import_service
 
 log = get_logger("routes.rag")
 
@@ -37,26 +39,48 @@ def _ok(data=None, msg="ok", status=200):
     return jsonify({"code": 0, "msg": msg, "data": data}), status
 
 
-def _fail(message, status=400):
-    return jsonify({"code": status, "msg": message, "data": None}), status
+def _fail(message, status=400, data=None):
+    return jsonify({"code": status, "msg": message, "data": data}), status
 
 
 def _handle(fn):
-    """把 RAGError 转成规范响应，其他异常转 500。"""
+    """把 ParseError / RAGError 转成规范响应，其他异常转 500。"""
     try:
         return fn()
+    except ParseError as exc:
+        log.warning("文件解析被拒绝(%s): %s", exc.code, exc.message)
+        return _fail(
+            exc.message,
+            exc.status_code,
+            {"error_code": exc.code, "detail": exc.detail},
+        )
     except rag_manager.RAGError as exc:
         # 业务异常：客户端可读信息走响应，服务端只记一行简洁日志
         log.warning("RAG 操作被拒绝(%s): %s", exc.status_code, exc.message)
-        return _fail(exc.message, exc.status_code)
+        return _fail(exc.message, exc.status_code, {"error_code": "rag_error"})
     except Exception as exc:  # noqa: BLE001
         log.error("RAG 接口未捕获异常: %s", exc, exc_info=True)
-        return _fail(f"服务器内部错误：{exc}", 500)
+        return _fail(f"服务器内部错误：{exc}", 500, {"error_code": "internal_error"})
 
 
 def _owner_id():
     """当前登录用户 id（本路由已要求登录，正常不会为空）。"""
     return getattr(request, "current_user", {}).get("user_id")
+
+
+# ── 支持格式 ──────────────────────────────────────────────────────────
+
+@rag_bp.route("/formats", methods=["GET"])
+@login_required
+def list_formats():
+    """返回当前可导入的格式、大小上限与旧版 Office 是否可用。"""
+    def _run():
+        return _ok({
+            "max_size": import_service.MAX_UPLOAD_BYTES,
+            "max_files": import_service.MAX_FILES,
+            "formats": registry.describe(),
+        })
+    return _handle(_run)
 
 
 # ── 列表 ──────────────────────────────────────────────────────────────
@@ -126,8 +150,8 @@ def upload_document():
     """
     上传文件并立即解析、索引。
 
-    前端用法：FormData，字段名 `file`。
-    支持 .md/.markdown/.txt/.pdf/.docx/.doc
+    前端用法：FormData，字段名 `file`；可选 `title`。
+    支持 .md/.markdown/.txt/.pdf/.docx/.doc/.xlsx/.xlsm/.xls
     """
     def _run():
         uploaded = request.files.get("file") or request.files.get("upload")
@@ -141,14 +165,20 @@ def upload_document():
         raw = uploaded.read()
         log.info("收到文件上传: %s (%d 字节) 由用户 %s 发起",
                  uploaded.filename, len(raw), _owner_id())
-        result = rag_manager.save_uploaded_file(
+        result = import_service.import_file(
             filename=uploaded.filename,
             raw=raw,
             owner_id=_owner_id(),
+            title=(request.form.get("title") or "").strip() or None,
         )
-        msg = f"文件已覆盖并重新索引（{result['chunk_count']} 个切片）" if result.get("replaced") \
-            else f"文件已上传并索引（{result['chunk_count']} 个切片）"
-        return _ok(result, msg, 200 if result.get("replaced") else 201)
+        if result.get("skipped"):
+            msg = f"内容与解析器版本未变化，跳过重新索引（{result['chunk_count']} 个切片）"
+        elif result.get("replaced"):
+            msg = f"文件已覆盖并重新索引（{result['chunk_count']} 个切片）"
+        else:
+            msg = f"文件已导入并索引（{result['chunk_count']} 个切片）"
+        status = 200 if (result.get("replaced") or result.get("skipped")) else 201
+        return _ok(result, msg, status)
     return _handle(_run)
 
 
@@ -200,7 +230,7 @@ def get_document_chunks(name):
 @login_required
 def delete_document(name):
     """
-    删除文档：先摘除向量库切片，再删 MySQL 记录（切片级联删除）。
+    删除文档：删除数据库记录，切片与向量由外键级联清除。
     """
     def _run():
         result = rag_manager.delete_document(rag_store.normalize_name(name))
@@ -213,7 +243,7 @@ def delete_document(name):
 @rag_bp.route("/documents/<path:name>/refresh", methods=["POST"])
 @login_required
 def refresh_document(name):
-    """按 MySQL 中保存的原文重新索引该文档（不触碰其他文档）。"""
+    """按数据库中保存的原文重新索引该文档（不触碰其他文档）。"""
     def _run():
         result = rag_manager.refresh_document(rag_store.normalize_name(name))
         return _ok(result, f"已重建 {result['name']} 的索引（{result['chunk_count']} 个切片）")
@@ -223,7 +253,7 @@ def refresh_document(name):
 @rag_bp.route("/rebuild", methods=["POST"])
 @login_required
 def rebuild():
-    """以 MySQL 记录为准，全量重建向量库。"""
+    """以数据库记录为准，全量重建切片与向量。"""
     def _run():
         result = rag_manager.rebuild_all()
         return _ok(result, f"全量重建完成：{result['documents']} 个文档 / {result['chunks']} 个切片")
@@ -235,35 +265,38 @@ def rebuild():
 @login_required
 def status():
     """
-    查看知识库状态：MySQL 记录数、向量库切片数、两边是否一致。
+    查看知识库状态：文档数、切片数、向量完整性与两边是否一致。
     便于排查「管理页面显示的切片数与实际检索不一致」这类问题。
     """
     def _run():
-        from app.llm.rag import get_engine
-
         rows = rag_store.list_documents()
-        mysql_names = {r["name"] for r in rows}
-        engine = get_engine(verbose=False)
-        engine_names = set(engine.source_names())
+        db_names = {r["name"] for r in rows}
+        vector_names = rag_store.vector_document_names()
+        stats = rag_store.chunk_stats()
+        missing = stats["total"] - stats["embedded"]
 
-        only_mysql = sorted(mysql_names - engine_names)
-        only_vector = sorted(engine_names - mysql_names)
-        consistent = mysql_names == engine_names
+        only_in_db = sorted(db_names - vector_names)
+        only_vector = sorted(vector_names - db_names)
+        consistent = db_names == vector_names and missing == 0
 
         if consistent:
             log.debug("知识库一致性自检通过: %d 个文档 / %d 个切片",
-                      len(mysql_names), engine.chunk_count())
+                      len(db_names), stats["total"])
         else:
-            # 不一致是运维信号：说明 MySQL 与向量库脱节，需要 rebuild 或 refresh
-            log.warning("知识库不一致: 仅 MySQL 有 %s；仅向量库有 %s",
-                        only_mysql, only_vector)
+            # 不一致是运维信号：说明文档、切片与向量脱节，需要 rebuild 或 refresh
+            log.warning("知识库不一致: 仅数据库有 %s；仅向量库有 %s；缺失向量 %d",
+                        only_in_db, only_vector, missing)
 
+        meta = rag_store.get_index_meta() or {}
         return _ok({
-            "mysql_documents": len(mysql_names),
-            "mysql_chunks": sum((r.get("chunk_count") or 0) for r in rows),
-            "vector_documents": len(engine_names),
-            "vector_chunks": engine.chunk_count(),
-            "only_in_mysql": only_mysql,
+            "db_documents": len(db_names),
+            "db_chunks": stats["total"],
+            "vector_documents": len(vector_names),
+            "vector_chunks": stats["total"],
+            "missing_embeddings": missing,
+            "embedding_model": meta.get("embedding_model"),
+            "embedding_dimension": meta.get("dimension"),
+            "only_in_db": only_in_db,
             "only_in_vector": only_vector,
             "consistent": consistent,
         })
