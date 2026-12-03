@@ -13,6 +13,7 @@ env/
 
 # ---- 运行时临时目录 ----
 .tmp/
+.pg/
 *.log
 logs/
 
@@ -44,3 +45,8 @@ dist/
 # ---- 操作系统 ----
 Thumbs.db
 .DS_Store
+
+# ---- 第三方参考源码 / 个人材料（不入版本库） ----
+WeKnora-main/
+deliverables/
+code-preview.html
