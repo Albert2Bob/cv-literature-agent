@@ -7,7 +7,9 @@
 大部分措辞，改动集中在三处：
 
   1. 语言与领域：改为中文、面向计算机视觉与深度学习科研场景；
-  2. 去掉 managed_agents（子智能体）相关段落：本项目暂未启用；
+  2. 保留并中文化了 `managed_agents`（子智能体）段落与 `planning`（计划）段落：
+     子 Agent 也是工具，计划模板按动作语言分两套（见下方 PLANNING_* 与
+     MANAGED_AGENT_* 常量）；
   3. 增加「科研技能路由」段落（`custom_instructions`），把项目已有的
      `list_skills / read_skill` 渐进式技能机制接进新引擎。
 
@@ -143,6 +145,18 @@ Action:
 - {{ tool.to_tool_calling_prompt() }}
 {%- endfor %}
 
+{%- if managed_agents and managed_agents.values() | list %}
+你还可以把一部分任务交给团队成员（子 Agent）。调用方式与调用工具完全一致：
+把任务描述写进 `task` 参数；需要额外上下文时放进 `additional_args`。
+子 Agent 看不到你的对话历史，所以任务描述要写清楚背景、目标和期望产出。
+可用的团队成员：
+{%- for agent in managed_agents.values() %}
+- {{ agent.name }}：{{ agent.description }}
+  输入：{{ agent.inputs }}；返回：{{ agent.output_type }}
+{%- endfor %}
+只在「子任务需要独立检索、结果很长」时委派；能一两个工具解决的事，自己调用工具。
+
+{% endif %}
 {% if custom_instructions %}
 {{ custom_instructions }}
 {% endif %}
@@ -251,6 +265,17 @@ final_answer("\\n".join(p["title"] for p in papers))
 {% endfor %}
 {{ code_block_closing_tag }}
 
+{%- if managed_agents and managed_agents.values() | list %}
+除了工具，你还可以把任务交给团队成员（子 Agent）。它们也是函数，参数是任务描述：
+{{ code_block_opening_tag }}
+{%- for agent in managed_agents.values() %}
+{{ agent.to_code_prompt() }}
+{% endfor %}
+{{ code_block_closing_tag }}
+委派一次会额外消耗一轮模型调用与时间，只在「子任务需要独立检索、返回内容很长」时使用；
+能一两个工具解决的事，自己写代码调用工具。
+
+{% endif %}
 {% if custom_instructions %}
 {{ custom_instructions }}
 {% endif %}
@@ -276,6 +301,13 @@ final_answer("\\n".join(p["title"] for p in papers))
 # ==============================================================
 #  计划（planning_interval > 0 时启用）
 # ==============================================================
+# 计划模板按「动作语言」分成两套：
+#   - CodeAgent：工具以 Python 函数签名投影，计划里也按代码块展示；
+#   - ToolCallingAgent：工具以 function calling 说明投影，不带代码围栏。
+# 上游 smolagents 把 planning 写在各 agent 的 YAML 里各一份，本项目保持同样做法
+# （此前只有 code 版，ToolCallingAgent 复用它，导致计划提示词里的工具形态
+# 与实际动作语言不一致）。
+
 PLANNING_INITIAL_PROMPT = """\
 你是擅长拆解科研任务的规划专家。下面给你一个任务，请先梳理事实，再给出行动计划。
 
@@ -295,6 +327,48 @@ PLANNING_INITIAL_PROMPT = """\
 {{ tool.to_code_prompt() }}
 {% endfor %}
 {{ code_block_closing_tag }}
+{%- if managed_agents and managed_agents.values() | list %}
+
+你也可以把任务交给这些子 Agent（参数是任务描述字符串）：
+{{ code_block_opening_tag }}
+{%- for agent in managed_agents.values() %}
+{{ agent.to_code_prompt() }}
+{% endfor %}
+{{ code_block_closing_tag }}
+{%- endif %}
+
+---
+任务：
+```
+{{ task }}
+```
+先写事实梳理，再写计划。
+"""
+
+PLANNING_INITIAL_PROMPT_TOOL_CALLING = """\
+你是擅长拆解科研任务的规划专家。下面给你一个任务，请先梳理事实，再给出行动计划。
+
+## 1. 事实梳理
+### 1.1 任务中已给出的事实
+### 1.2 需要查证的事实（写清楚去哪里查）
+### 1.3 需要推导的事实（计算/推理）
+
+## 2. 行动计划
+给出一步一步的高层计划，每一步对应一次工具调用或一次计算。
+不要写具体的工具调用参数，只写高层步骤。
+写完计划后输出 <end_plan> 并停止。
+
+你可以使用这些工具（与 function calling 的定义一致）：
+{%- for tool in tools.values() %}
+- {{ tool.to_tool_calling_prompt() }}
+{%- endfor %}
+{%- if managed_agents and managed_agents.values() | list %}
+
+你也可以把任务交给这些子 Agent（把任务描述写进 task 参数）：
+{%- for agent in managed_agents.values() %}
+- {{ agent.name }}：{{ agent.description }}
+{%- endfor %}
+{%- endif %}
 
 ---
 任务：
@@ -325,7 +399,70 @@ PLANNING_UPDATE_POST = """\
 ## 2. 计划
 （还剩 {{ remaining_steps }} 步可用）
 写完计划后输出 <end_plan> 并停止。
+
+你仍然可以使用这些工具（像普通 Python 函数一样）：
+{{ code_block_opening_tag }}
+{%- for tool in tools.values() %}
+{{ tool.to_code_prompt() }}
+{% endfor %}
+{{ code_block_closing_tag }}
+{%- if managed_agents and managed_agents.values() | list %}
+
+以及这些子 Agent（参数是任务描述字符串）：
+{%- for agent in managed_agents.values() %}
+- {{ agent.name }}：{{ agent.description }}
+{%- endfor %}
+{%- endif %}
 """
+
+PLANNING_UPDATE_POST_TOOL_CALLING = """\
+现在输出更新后的事实梳理：
+## 1. 更新后的事实
+### 1.1 任务已给出的事实
+### 1.2 已经学到的事实
+### 1.3 仍需查证的事实
+### 1.4 仍需推导的事实
+
+然后给出新的高层计划：
+## 2. 计划
+（还剩 {{ remaining_steps }} 步可用）
+写完计划后输出 <end_plan> 并停止。
+
+你仍然可以使用这些工具（与 function calling 的定义一致）：
+{%- for tool in tools.values() %}
+- {{ tool.to_tool_calling_prompt() }}
+{%- endfor %}
+{%- if managed_agents and managed_agents.values() | list %}
+
+以及这些子 Agent（把任务描述写进 task 参数）：
+{%- for agent in managed_agents.values() %}
+- {{ agent.name }}：{{ agent.description }}
+{%- endfor %}
+{%- endif %}
+"""
+
+
+# ==============================================================
+#  子 Agent 委派（managed agents）
+# ==============================================================
+MANAGED_AGENT_TASK = """\
+你是一名名为 '{{ name }}' 的科研子 Agent，任务由主 Agent 委派。
+---
+任务：
+{{ task }}
+---
+你正在协助主 Agent 完成一个更大的任务，因此不要只给一句话结论：
+请给出足够详细、可以直接被主 Agent 使用和引用的信息。
+
+你的 final_answer 必须包含以下三部分：
+### 1. 任务结论（简短版）
+### 2. 任务结论（详细版）
+### 3. 附加上下文（相关证据、检索到的论文/片段、不确定之处）
+"""
+
+MANAGED_AGENT_REPORT = """\
+以下是子 Agent '{{ name }}' 提交的报告：
+{{ final_answer }}"""
 
 
 # ==============================================================
@@ -345,14 +482,24 @@ FINAL_ANSWER_POST = """\
 # ==============================================================
 #  组装成与 smolagents 一致的 PromptTemplates 结构
 # ==============================================================
-def build_prompt_templates(system_prompt: str) -> dict[str, Any]:
-    """返回 PromptTemplates 形状的字典（system_prompt / planning / final_answer）。"""
+def build_prompt_templates(system_prompt: str, planning: dict[str, str] | None = None) -> dict[str, Any]:
+    """
+    返回 PromptTemplates 形状的字典。
+
+    四块：system_prompt / planning / managed_agent / final_answer。
+    默认用 CodeAgent 版计划模板；ToolCallingAgent 传自己的那一套。
+    """
+    planning = planning or {
+        "initial_plan": PLANNING_INITIAL_PROMPT,
+        "update_plan_pre_messages": PLANNING_UPDATE_PRE,
+        "update_plan_post_messages": PLANNING_UPDATE_POST,
+    }
     return {
         "system_prompt": system_prompt,
-        "planning": {
-            "initial_plan": PLANNING_INITIAL_PROMPT,
-            "update_plan_pre_messages": PLANNING_UPDATE_PRE,
-            "update_plan_post_messages": PLANNING_UPDATE_POST,
+        "planning": dict(planning),
+        "managed_agent": {
+            "task": MANAGED_AGENT_TASK,
+            "report": MANAGED_AGENT_REPORT,
         },
         "final_answer": {
             "pre_messages": FINAL_ANSWER_PRE,
@@ -361,5 +508,11 @@ def build_prompt_templates(system_prompt: str) -> dict[str, Any]:
     }
 
 
-TOOL_CALLING_TEMPLATES = build_prompt_templates(TOOL_CALLING_SYSTEM_PROMPT)
+TOOL_CALLING_PLANNING = {
+    "initial_plan": PLANNING_INITIAL_PROMPT_TOOL_CALLING,
+    "update_plan_pre_messages": PLANNING_UPDATE_PRE,
+    "update_plan_post_messages": PLANNING_UPDATE_POST_TOOL_CALLING,
+}
+
+TOOL_CALLING_TEMPLATES = build_prompt_templates(TOOL_CALLING_SYSTEM_PROMPT, TOOL_CALLING_PLANNING)
 CODE_AGENT_TEMPLATES = build_prompt_templates(CODE_AGENT_SYSTEM_PROMPT)
