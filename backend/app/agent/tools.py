@@ -115,6 +115,16 @@ class Tool(BaseTool):
     # 动态生成的工具（如 LangChain 桥接）无法声明真实签名时把它置为 True
     skip_forward_signature_validation: bool = False
 
+    # 是否允许与同一轮里的其它工具**并行执行**。
+    # 默认 False 是刻意的：并行意味着「同时读写共享资源」，只有明确只读、
+    # 无共享可变状态的工具才应该打开它。新增工具不标记就永远走串行。
+    parallel_safe: bool = False
+
+    # 本工具返回结果被写进 observation 时的字符上限。
+    # None = 用 Agent 的默认上限（Config.AGENT_OBS_MAX_CHARS）。
+    # 检索类工具应该给得比计算类大：它们的返回既有用又很长。
+    max_observation_chars: int | None = None
+
     def __init__(self, *args, **kwargs):
         self.is_initialized = False
         self.validate_arguments()
@@ -369,41 +379,50 @@ def get_tool_schema(function: Callable) -> dict:
     }
 
 
-def tool(tool_function: Callable) -> Tool:
+def tool(tool_function: Callable | None = None, *, parallel_safe: bool = False) -> "Tool | Callable":
     """
     把普通函数变成一个 Tool 实例（照抄 smolagents 的做法：动态创建 Tool 子类）。
 
     用法：
         @tool
         def word_count(text: str) -> int:
-            '''统计字数。
+            '''统计字数。'''
 
-            Args:
-                text: 待统计的文本
-            '''
-            return len(text)
+        @tool(parallel_safe=True)          # 明确声明「只读、可并行」
+        def get_time():
+            '''取当前时间。'''
     """
-    schema = get_tool_schema(tool_function)
+    def _build(fn: Callable) -> Tool:
+        schema = get_tool_schema(fn)
 
-    class SimpleTool(Tool):
-        name = schema["name"]
-        description = schema["description"]
-        inputs = schema["inputs"]
-        output_type = schema["output_type"]
+        class SimpleTool(Tool):
+            name = schema["name"]
+            description = schema["description"]
+            inputs = schema["inputs"]
+            output_type = schema["output_type"]
 
-        def __init__(self):
-            self.is_initialized = True
+            def __init__(self):
+                self.is_initialized = True
 
-        def validate_arguments(self):
-            # schema 就是从 forward 本身推导出来的，再做一次签名比对没有意义，
-            # 而且动态函数的签名没有 self，反而会误报。
-            return None
+            def validate_arguments(self):
+                # schema 就是从 forward 本身推导出来的，再做一次签名比对没有意义，
+                # 而且动态函数的签名没有 self，反而会误报。
+                return None
 
-        def forward(self, *args, **kwargs):
-            return tool_function(*args, **kwargs)
+            def forward(self, *args, **kwargs):
+                return fn(*args, **kwargs)
 
-    SimpleTool.__name__ = f"SimpleTool_{schema['name']}"
-    return SimpleTool()
+        SimpleTool.__name__ = f"SimpleTool_{schema['name']}"
+        instance = SimpleTool()
+        # 类体里直接写 `parallel_safe = parallel_safe` 会因作用域问题取不到闭包变量，
+        # 所以创建实例后再覆盖（实例属性优先于类属性）。
+        instance.parallel_safe = bool(parallel_safe)
+        return instance
+
+    # 兼容 @tool 与 @tool(parallel_safe=True) 两种写法
+    if tool_function is None:
+        return _build
+    return _build(tool_function)
 
 
 # ==============================================================

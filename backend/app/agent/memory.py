@@ -45,7 +45,17 @@ class MemoryStep:
     def dict(self) -> dict:
         return get_dict_from_nested_dataclasses(self)
 
-    def to_messages(self, summary_mode: bool = False) -> list[ChatMessage]:
+    def to_messages(
+        self,
+        summary_mode: bool = False,
+        mask_observation: bool = False,
+    ) -> list[ChatMessage]:
+        """
+        Args:
+            summary_mode: 摘要模式（丢掉冗长的模型输出/计划，供压缩与计划更新使用）
+            mask_observation: 观测掩码（只对 ActionStep 有意义）：把 observation 正文
+                换成一行占位符，保留「第几步 / 调了哪些工具 / 原来多长」。见 AgentMemory。
+        """
         raise NotImplementedError
 
 
@@ -57,7 +67,7 @@ class MemoryStep:
 class SystemPromptStep(MemoryStep):
     system_prompt: str
 
-    def to_messages(self, summary_mode: bool = False) -> list[ChatMessage]:
+    def to_messages(self, summary_mode: bool = False, mask_observation: bool = False) -> list[ChatMessage]:
         if summary_mode:
             return []
         return [ChatMessage(role=MessageRole.SYSTEM, content=self.system_prompt)]
@@ -69,7 +79,7 @@ class TaskStep(MemoryStep):
     # 本项目的多轮上下文（摘要 + 最近对话）直接拼进任务文本，见 runtime.compose_task
     task_images: list | None = None
 
-    def to_messages(self, summary_mode: bool = False) -> list[ChatMessage]:
+    def to_messages(self, summary_mode: bool = False, mask_observation: bool = False) -> list[ChatMessage]:
         return [ChatMessage(role=MessageRole.USER, content=f"New task:\n{self.task}")]
 
 
@@ -104,6 +114,10 @@ class ActionStep(MemoryStep):
     # 上下文，因此 CodeAgent 会把它置为 False。（与上游 smolagents 的唯一渲染差异）
     render_tool_calls: bool = True
 
+    # 本步因「上下文超限」被降级重试过（观测全掩码）。只用于观测与排障，
+    # 不参与任何渲染决策。
+    trimmed_for_context: bool = False
+
     def dict(self) -> dict:
         return {
             "step_number": self.step_number,
@@ -127,9 +141,10 @@ class ActionStep(MemoryStep):
             "action_output": make_json_serializable(self.action_output),
             "token_usage": self.token_usage.dict() if self.token_usage else None,
             "is_final_answer": self.is_final_answer,
+            "trimmed_for_context": self.trimmed_for_context,
         }
 
-    def to_messages(self, summary_mode: bool = False) -> list[ChatMessage]:
+    def to_messages(self, summary_mode: bool = False, mask_observation: bool = False) -> list[ChatMessage]:
         messages: list[ChatMessage] = []
 
         # 1) 模型本轮的文本（Thought / 代码）
@@ -159,11 +174,19 @@ class ActionStep(MemoryStep):
             )
 
         # 3) 观测结果（伪角色 tool-response，渲染时会降维成 user 文本）
+        #
+        # mask_observation=True 时只留「骨架」：第几步、调了哪些工具、原来多少字符。
+        # 这是本项目控制单次 run 上下文的核心手段（见 AgentMemory.masked_step_numbers）。
         if self.observations is not None:
+            content = (
+                _observation_placeholder(self)
+                if mask_observation
+                else f"Observation:\n{self.observations}"
+            )
             messages.append(
                 ChatMessage(
                     role=MessageRole.TOOL_RESPONSE,
-                    content=f"Observation:\n{self.observations}",
+                    content=content,
                 )
             )
 
@@ -178,6 +201,25 @@ class ActionStep(MemoryStep):
             messages.append(ChatMessage(role=MessageRole.TOOL_RESPONSE, content=content))
 
         return messages
+
+
+def _observation_placeholder(step: "ActionStep") -> str:
+    """
+    被掩码的 observation 长什么样。
+
+    三个信息缺一不可：
+      - **第几步**：模型才能把它和上面的思考/代码对上；
+      - **调了哪些工具**：否则模型不知道自己已经检索过什么；
+      - **原长度 + 可以重新调用**：避免它凭残缺信息硬答，也避免它无谓地重查。
+
+    刻意不写「内容摘要」：写了就还得判断哪些内容重要，那是 P2 压缩器的事。
+    """
+    tools = "、".join(tc.name for tc in (step.tool_calls or [])) or "工具"
+    size = len(step.observations or "")
+    return (
+        f"Observation:\n（第 {step.step_number} 步 {tools} 的输出共 {size:,} 字符，"
+        f"已省略；如仍需细节可重新调用）"
+    )
 
 
 def _tool_call_dict(tool_call: ToolCall) -> dict:
@@ -214,7 +256,7 @@ class PlanningStep(MemoryStep):
             "token_usage": self.token_usage.dict() if self.token_usage else None,
         }
 
-    def to_messages(self, summary_mode: bool = False) -> list[ChatMessage]:
+    def to_messages(self, summary_mode: bool = False, mask_observation: bool = False) -> list[ChatMessage]:
         if summary_mode:
             return []
         # 第二条 user 消息是刻意的：制造一次角色翻转，防止模型顺着计划继续往下写
@@ -228,8 +270,55 @@ class PlanningStep(MemoryStep):
 class FinalAnswerStep(MemoryStep):
     output: Any
 
-    def to_messages(self, summary_mode: bool = False) -> list[ChatMessage]:
+    def to_messages(self, summary_mode: bool = False, mask_observation: bool = False) -> list[ChatMessage]:
         return []
+
+
+@dataclass
+class CompactStep(MemoryStep):
+    """
+    LLM 压缩产物（P2）：把「较早的一批步骤」压成一段工作摘要。
+
+    它**不是**普通 Step 的替代品：原始 `ActionStep` 仍然完整保留在 `AgentMemory.steps`
+    里（trace / 回放 / 排障都不受影响），压缩只发生在**渲染**阶段——
+    被覆盖的步骤不再进入 prompt，改由这一条摘要代表。
+
+    字段：
+        summary           压缩后的摘要文本
+        covered_upto_step 覆盖到第几个 ActionStep（含），渲染时该步及更早的步骤被跳过
+        dropped_chars     被压缩掉的总字符数（用于日志与基准）
+        token_usage       压缩这次模型调用的用量（计入 run 总成本）
+    """
+    summary: str
+    covered_upto_step: int
+    dropped_chars: int = 0
+    timing: Timing = field(default_factory=Timing)
+    token_usage: TokenUsage | None = None
+
+    def dict(self) -> dict:
+        return {
+            "summary": self.summary,
+            "covered_upto_step": self.covered_upto_step,
+            "dropped_chars": self.dropped_chars,
+            "timing": self.timing.dict(),
+            "token_usage": self.token_usage.dict() if self.token_usage else None,
+        }
+
+    def to_messages(self, summary_mode: bool = False, mask_observation: bool = False) -> list[ChatMessage]:
+        if summary_mode:
+            # 摘要模式下保留压缩结果：它本身就是「摘要」，再丢一次就真没信息了
+            pass
+        # 与 PlanningStep 同理：第二条 user 消息制造角色翻转，避免模型顺着摘要继续写
+        return [
+            ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content=f"【历史工作摘要（第 1~{self.covered_upto_step} 步，原始记录已压缩）】\n{self.summary}",
+            ),
+            ChatMessage(
+                role=MessageRole.USER,
+                content="以上是已经完成的工作。请继续完成任务，不要重复已完成的部分。",
+            ),
+        ]
 
 
 # ==============================================================
@@ -247,19 +336,110 @@ class AgentMemory:
     def __init__(self, system_prompt: str):
         self.system_prompt: SystemPromptStep = SystemPromptStep(system_prompt=system_prompt)
         self.steps: list[MemoryStep] = []
+        # P2 压缩产物；None 表示还没压缩过（默认路径，行为与旧版完全一致）
+        self.compaction: CompactStep | None = None
+        # 压缩次数（观测用：基准与日志会读它）
+        self.compaction_count: int = 0
 
     def reset(self):
         """清空步骤，保留 system prompt。"""
         self.steps = []
+        self.compaction = None
+        self.compaction_count = 0
 
     def add(self, step: MemoryStep):
         self.steps.append(step)
 
-    def to_messages(self, summary_mode: bool = False) -> list[ChatMessage]:
+    # ---------------- 观测掩码（上下文预算的核心） ----------------
+
+    def masked_step_numbers(self, keep_last_observations: int | None) -> set[int]:
+        """
+        算出「哪些步骤的 observation 应该被掩码」。
+
+        三条判据，缺一不可：
+          1. 必须是 `ActionStep`（计划/任务步骤没有观测，且本身很短）；
+          2. 不在最近 `keep_last_observations` 个 ActionStep 之内——最近几步的观测
+             通常正是下一步要做判断的依据，删了会直接让模型失去上下文；
+          3. `error is None` 且不是最终答案步：错误信息很短、却是「别再犯」的关键，
+             最终答案步的观测就是答案本身，两者都不能删。
+
+        Args:
+            keep_last_observations: `None` 表示不掩码（旧行为，测试与离线脚本默认走这条）。
+                0 表示除错误/最终答案外全部掩码（上下文超限时的紧急降级）。
+        """
+        if keep_last_observations is None:
+            return set()
+
+        keep = max(0, int(keep_last_observations))
+        action_steps = [s for s in self.steps if isinstance(s, ActionStep)]
+        candidates = action_steps[:-keep] if keep else action_steps
+        return {
+            s.step_number
+            for s in candidates
+            if s.observations and s.error is None and not s.is_final_answer
+        }
+
+    def to_messages(
+        self,
+        summary_mode: bool = False,
+        keep_last_observations: int | None = None,
+    ) -> list[ChatMessage]:
+        """
+        Args:
+            summary_mode: 摘要模式（计划更新、兜底总结用）
+            keep_last_observations: 观测掩码策略；`None` = 不掩码（完全等价于旧行为）
+
+        渲染顺序：system → Task → (压缩摘要) → 未被压缩的步骤。
+        被压缩覆盖的步骤**不会消失**，只是不进入 prompt（原始对象仍在 `self.steps` 里）。
+        """
+        masked = self.masked_step_numbers(keep_last_observations)
+        cutoff = self._compaction_cutoff()
         messages = self.system_prompt.to_messages(summary_mode=summary_mode)
-        for step in self.steps:
-            messages.extend(step.to_messages(summary_mode=summary_mode))
+        has_task = False
+
+        for index, step in enumerate(self.steps):
+            if isinstance(step, TaskStep):
+                has_task = True
+                messages.extend(step.to_messages(summary_mode=summary_mode))
+                if self.compaction is not None:
+                    messages.extend(self.compaction.to_messages(summary_mode=summary_mode))
+                continue
+            if index <= cutoff:
+                continue
+            step_number = getattr(step, "step_number", None)
+            messages.extend(
+                step.to_messages(
+                    summary_mode=summary_mode,
+                    mask_observation=step_number in masked,
+                )
+            )
+
+        # 极端情况：记忆里还没有 TaskStep 就先有了压缩结果（不应发生，但别让摘要丢掉）
+        if self.compaction is not None and not has_task:
+            messages[0:0] = self.compaction.to_messages(summary_mode=summary_mode)
+
         return messages
+
+    def _compaction_cutoff(self) -> int:
+        """返回「被压缩覆盖的最后一步」在 `steps` 里的下标；没压缩过返回 -1。"""
+        if self.compaction is None:
+            return -1
+        target = self.compaction.covered_upto_step
+        cutoff = -1
+        for index, step in enumerate(self.steps):
+            if isinstance(step, ActionStep) and step.step_number <= target:
+                cutoff = index
+        return cutoff
+
+    def rendered_chars(self, summary_mode: bool = False, keep_last_observations: int | None = None) -> int:
+        """当前渲染出来的 prompt 字符数（日志/基准用，不做额外分配）。"""
+        return sum(
+            len(m.to_text())
+            for m in self.to_messages(
+                summary_mode=summary_mode,
+                keep_last_observations=keep_last_observations,
+            )
+        )
 
     def get_succinct_steps(self) -> list[dict]:
         """精简视图：去掉最占空间的 model_input_messages。"""
@@ -287,6 +467,9 @@ class AgentMemory:
                 if step.token_usage is None:
                     return None
                 total = total + step.token_usage
+        # 压缩调用同样花钱，必须计入 run 总成本
+        if self.compaction is not None and self.compaction.token_usage is not None:
+            total = total + self.compaction.token_usage
         return total
 
 
