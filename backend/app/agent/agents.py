@@ -64,6 +64,7 @@ from app.agent.memory import (
     TaskStep,
 )
 from app.agent.models import Model
+from app.agent.condense import HistoryCondenser
 from app.agent.prompts import (
     CODE_AGENT_TEMPLATES,
     CODE_BLOCK_CLOSING,
@@ -150,6 +151,11 @@ class MultiStepAgent(ABC):
         name: str | None = None,
         description: str | None = None,
         final_answer_checks: list | None = None,
+        observation_masking: bool = False,
+        keep_last_observations: int = 2,
+        observation_max_chars: int | None = None,
+        context_window: int = 64_000,
+        condenser: "HistoryCondenser | None" = None,
     ):
         self.agent_name = self.__class__.__name__
         self.model = model
@@ -170,6 +176,16 @@ class MultiStepAgent(ABC):
         self.description = description
         self.instructions = instructions
         self.final_answer_checks = final_answer_checks or []
+        # ---- 上下文预算策略（默认全关，由 runtime 按配置注入）----
+        # 观测掩码：只把「较早的」observation 正文换成占位符，不删除步骤、不改字段。
+        # 默认 False 是为了让离线用例与直接构造的 Agent 保持旧行为。
+        self.observation_masking = bool(observation_masking)
+        self.keep_last_observations = max(0, int(keep_last_observations))
+        # 单步 observation 的字符上限（P1）；None 表示沿用工具自身的上限/不做限制
+        self.observation_max_chars = observation_max_chars
+        self.context_window = int(context_window)
+        # 历史压缩器（P2）：None = 不压缩，行为与旧版一致
+        self.condenser = condenser
         self.task: str | None = None
         self.delegation_limits = delegation_limits or DelegationLimits()
         self.provide_run_summary = provide_run_summary
@@ -353,6 +369,10 @@ class MultiStepAgent(ABC):
         action_step = None
 
         while not returned_final_answer and self.step_number <= max_steps:
+            # ---- 0) 历史压缩（可选，P2）----
+            # 放在最前面：它影响本轮渲染出来的 prompt，必须早于计划与动作步骤
+            self._maybe_condense()
+
             # ---- 1) 计划步骤（可选）----
             if self.planning_interval is not None and (
                 self.step_number == 1 or (self.step_number - 1) % self.planning_interval == 0
@@ -405,6 +425,39 @@ class MultiStepAgent(ABC):
         except Exception as exc:  # noqa: BLE001 - 回调失败不能影响主流程
             log.warning("步骤回调执行失败（已忽略）: %s", exc)
 
+    def _maybe_condense(self):
+        """
+        需要时压缩一次历史（P2）。
+
+        失败只降级不抛错：压缩是优化项，绝不能因为它让整轮对话失败。
+        断路器在 `HistoryCondenser` 内部维护（连续失败 N 次后不再尝试）。
+        """
+        if self.condenser is None:
+            return
+        try:
+            before = self.memory.rendered_chars(
+                keep_last_observations=(
+                    self.keep_last_observations if self.observation_masking else None
+                )
+            )
+            if not self.condenser.maybe_condense(self):
+                return
+            after = self.memory.rendered_chars(
+                keep_last_observations=(
+                    self.keep_last_observations if self.observation_masking else None
+                )
+            )
+            compaction = self.memory.compaction
+            log.info(
+                "历史已压缩：覆盖第 1~%d 步，prompt %d → %d 字符（-%.0f%%），丢弃原始内容 %d 字符",
+                compaction.covered_upto_step if compaction else 0,
+                before, after,
+                (1 - after / before) * 100 if before else 0,
+                compaction.dropped_chars if compaction else 0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("历史压缩失败（已忽略）: %s: %s", type(exc).__name__, exc)
+
     def _handle_max_steps_reached(self, task: str) -> Any:
         """步数用尽：带上全部记忆再问一次模型，要一个总结性答案。"""
         try:
@@ -439,43 +492,17 @@ class MultiStepAgent(ABC):
 
     def _make_planning_step(self, task: str, is_first_step: bool) -> PlanningStep:
         start = time.time()
+        input_messages = self._build_planning_messages(task, is_first_step)
 
-        if is_first_step:
-            input_messages = [
-                ChatMessage(
-                    role=MessageRole.USER,
-                    content=populate_template(
-                        self.prompt_templates["planning"]["initial_plan"],
-                        variables=self._planning_variables(task),
-                    ),
-                )
-            ]
-        else:
-            # 摘要模式去掉冗长观测，避免新计划被旧细节带跑
-            input_messages = [
-                ChatMessage(
-                    role=MessageRole.SYSTEM,
-                    content=populate_template(
-                        self.prompt_templates["planning"]["update_plan_pre_messages"],
-                        variables={"task": task},
-                    ),
-                )
-            ]
-            input_messages += self.write_memory_to_messages(summary_mode=True)[1:]
-            input_messages.append(
-                ChatMessage(
-                    role=MessageRole.USER,
-                    content=populate_template(
-                        self.prompt_templates["planning"]["update_plan_post_messages"],
-                        variables={
-                            **self._planning_variables(task),
-                            "remaining_steps": max(self.max_steps - self.step_number, 1),
-                        },
-                    ),
-                )
-            )
-
-        plan_message = self.model.generate(input_messages, stop_sequences=[END_PLAN_TAG])
+        plan_message, used_messages, trimmed = self._generate_guarded(
+            lambda: input_messages,
+            # 降级时保留计划模板结构，只把记忆里的观测全部掩码
+            fallback_builder=(
+                None if is_first_step
+                else lambda: self._build_planning_messages(task, is_first_step, keep_last=0)
+            ),
+            stop_sequences=[END_PLAN_TAG],
+        )
         # 不是所有模型都老老实实遵守 stop_sequence，落库前再清一次标记
         plan_text = plan_message.to_text().replace(END_PLAN_TAG, "").strip()
 
@@ -484,14 +511,64 @@ class MultiStepAgent(ABC):
         else:
             plan = f"更新后的计划（原任务：{truncate_content(task, 200)}）：\n```\n{plan_text}\n```"
 
-        log.info("计划已生成（%s，%d 字）", "首次" if is_first_step else "更新", len(plan_text))
+        log.info("计划已生成（%s，%d 字%s）", "首次" if is_first_step else "更新", len(plan_text),
+                 "，已降级掩码" if trimmed else "")
         return PlanningStep(
-            model_input_messages=input_messages,
+            model_input_messages=used_messages,
             model_output_message=plan_message,
             plan=plan,
             timing=Timing(start_time=start, end_time=time.time()),
             token_usage=plan_message.token_usage,
         )
+
+    def _build_planning_messages(
+        self,
+        task: str,
+        is_first_step: bool,
+        keep_last: int | None = "__policy__",
+    ) -> list[ChatMessage]:
+        """构造计划提示词；`keep_last` 用于「超窗降级」时强制替换掩码策略。"""
+        if is_first_step:
+            return [
+                ChatMessage(
+                    role=MessageRole.USER,
+                    content=populate_template(
+                        self.prompt_templates["planning"]["initial_plan"],
+                        variables=self._planning_variables(task),
+                    ),
+                )
+            ]
+
+        # 摘要模式去掉冗长观测，避免新计划被旧细节带跑
+        messages = [
+            ChatMessage(
+                role=MessageRole.SYSTEM,
+                content=populate_template(
+                    self.prompt_templates["planning"]["update_plan_pre_messages"],
+                    variables={"task": task},
+                ),
+            )
+        ]
+        if keep_last == "__policy__":
+            memory_messages = self.write_memory_to_messages(summary_mode=True)
+        else:
+            memory_messages = self.memory.to_messages(
+                summary_mode=True, keep_last_observations=keep_last
+            )
+        messages += memory_messages[1:]
+        messages.append(
+            ChatMessage(
+                role=MessageRole.USER,
+                content=populate_template(
+                    self.prompt_templates["planning"]["update_plan_post_messages"],
+                    variables={
+                        **self._planning_variables(task),
+                        "remaining_steps": max(self.max_steps - self.step_number, 1),
+                    },
+                ),
+            )
+        )
+        return messages
 
     def _planning_variables(self, task: str) -> dict[str, Any]:
         tags = getattr(self, "code_block_tags", (CODE_BLOCK_OPENING, CODE_BLOCK_CLOSING))
@@ -507,20 +584,136 @@ class MultiStepAgent(ABC):
     # ---------------- 记忆渲染 ----------------
 
     def write_memory_to_messages(self, summary_mode: bool = False) -> list[ChatMessage]:
-        """把记忆渲染成 messages（全项目唯一入口）。"""
-        return self.memory.to_messages(summary_mode=summary_mode)
+        """
+        把记忆渲染成 messages（全项目唯一入口）。
+
+        掩码策略在这里统一注入，因此**计划更新、兜底总结、每一步推理**都自动共享同一套
+        上下文预算，不需要在三个调用点各写一遍。
+        """
+        return self.memory.to_messages(
+            summary_mode=summary_mode,
+            keep_last_observations=(
+                self.keep_last_observations if self.observation_masking else None
+            ),
+        )
+
+    def _render_without_observations(self) -> list[ChatMessage]:
+        """紧急降级渲染：除错误/最终答案外，所有观测都掩码。"""
+        return self.memory.to_messages(summary_mode=False, keep_last_observations=0)
+
+    # ---------------- 上下文超限兜底 ----------------
+
+    @staticmethod
+    def is_context_overflow(exc: BaseException) -> bool:
+        """
+        判断一次模型调用失败是不是「上下文超限」。
+
+        DeepSeek / OpenAI 兼容接口在超窗时返回 400，消息大致是
+        `This model's maximum context length is 65536 tokens ...`。
+        这里只做关键短语匹配，不解析具体数字：不同网关的措辞差别很大。
+        """
+        text = str(exc).lower()
+        return any(
+            marker in text
+            for marker in (
+                "maximum context length",
+                "context length",
+                "context_length_exceeded",
+                "prompt is too long",
+                "reduce the length",
+                "too many tokens",
+            )
+        )
+
+    def _generate_guarded(self, build_messages, fallback_builder=None, **generate_kwargs):
+        """
+        调模型；若因上下文超限失败，降级到「观测全掩码」再试一次。
+
+        返回 `(chat_message, 实际使用的 messages, 是否降级过)`。
+        只重试一次是刻意的：第二次还超限说明单步输出本身就过大，再试也是烧额度，
+        此时把原始错误抛给上层（runtime 会转成 [ERROR] 事件）。
+
+        Args:
+            build_messages:   正常策略下的 messages 构造器
+            fallback_builder: 降级时的构造器；不传则用「整段记忆 + 观测全掩码」
+                （计划/兜底总结这类带额外模板的场景必须自己传，否则会丢模板）
+
+        这里不捕获 `AgentGenerationError` 之外的异常：那些是真正的故障，不该被掩盖。
+        """
+        messages = build_messages()
+        try:
+            return self.model.generate(messages, **generate_kwargs), messages, False
+        except AgentGenerationError as exc:
+            if not self.observation_masking or not self.is_context_overflow(exc):
+                raise
+            log.warning(
+                "上下文超限，降级重试（掩码全部历史观测，原 prompt %d 字符）: %s",
+                sum(len(m.to_text()) for m in messages), shorten(str(exc), 160),
+            )
+            fallback = (fallback_builder or self._render_without_observations)()
+            chat_message = self.model.generate(fallback, **generate_kwargs)
+            return chat_message, fallback, True
+
+    # ---------------- 观测裁剪（P1：按工具的字符预算） ----------------
+
+    def _tool_char_limit(self, tool_name: str) -> int | None:
+        """单个工具的观测上限：工具自己声明优先，否则用 Agent 的默认上限。"""
+        tool = self.tools.get(tool_name) or self.managed_agent_tools.get(tool_name)
+        declared = getattr(tool, "max_observation_chars", None)
+        return declared if declared else self.observation_max_chars
+
+    def _trim_tool_output(self, tool_name: str, text: str) -> str:
+        """按工具预算截断一条工具结果（掐头留尾，保留结论所在的结尾）。"""
+        limit = self._tool_char_limit(tool_name)
+        if limit and len(text) > limit:
+            log.debug("工具 %s 输出 %d 字符超过预算 %d，已截断", tool_name, len(text), limit)
+            return truncate_content(text, limit)
+        return text
+
+    def _cap_observation(self, observation: str | None) -> str | None:
+        """一步的观测总量上限（同一轮多个工具叠加后的兜底）。"""
+        if not observation:
+            return observation
+        limit = self.observation_max_chars
+        if limit and len(observation) > limit:
+            log.info("单步观测 %d 字符超过上限 %d，已截断", len(observation), limit)
+            return truncate_content(observation, limit)
+        return observation
 
     # ---------------- 兜底总结 ----------------
 
     def provide_final_answer(self, task: str) -> ChatMessage:
         """步数用尽时，拿全部记忆再问一次模型，换取一个总结性答案。"""
+        messages = self._build_final_answer_messages(task)
+        try:
+            chat_message, _, _ = self._generate_guarded(
+                lambda: messages,
+                # 兜底总结是「记忆最满」的时刻，最容易超窗：降级时只掩码观测，保留首尾模板
+                fallback_builder=lambda: self._build_final_answer_messages(task, keep_last=0),
+            )
+            return chat_message
+        except Exception as exc:  # noqa: BLE001
+            return ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content=f"生成兜底答案时出错: {exc}",
+            )
+
+    def _build_final_answer_messages(
+        self,
+        task: str,
+        keep_last: int | None = "__policy__",
+    ) -> list[ChatMessage]:
         messages = [
             ChatMessage(
                 role=MessageRole.SYSTEM,
                 content=self.prompt_templates["final_answer"]["pre_messages"],
             )
         ]
-        messages += self.write_memory_to_messages()[1:]
+        if keep_last == "__policy__":
+            memory_messages = self.write_memory_to_messages()
+        else:
+            memory_messages = self.memory.to_messages(keep_last_observations=keep_last)
+        messages += memory_messages[1:]
         messages.append(
             ChatMessage(
                 role=MessageRole.USER,
@@ -530,13 +723,7 @@ class MultiStepAgent(ABC):
                 ),
             )
         )
-        try:
-            return self.model.generate(messages)
-        except Exception as exc:  # noqa: BLE001
-            return ChatMessage(
-                role=MessageRole.ASSISTANT,
-                content=f"生成兜底答案时出错: {exc}",
-            )
+        return messages
 
     # ---------------- 工具执行（两种 Agent 共用的部分） ----------------
 
@@ -642,13 +829,11 @@ class ToolCallingAgent(MultiStepAgent):
         )
 
     def _step_stream(self, memory_step: ActionStep) -> Generator[Any, None, None]:
-        input_messages = self.write_memory_to_messages()
-        memory_step.model_input_messages = input_messages
-
         # ---- 1) 调模型（带工具 schema；子 Agent 也是工具）----
+        # 超窗时 `_generate_guarded` 会自动降级到「观测全掩码」并重试一次
         try:
-            chat_message = self.model.generate(
-                input_messages,
+            chat_message, input_messages, trimmed = self._generate_guarded(
+                self.write_memory_to_messages,
                 stop_sequences=["Observation:"],
                 tools_to_call_from=self.tools_and_managed_agents,
             )
@@ -656,6 +841,10 @@ class ToolCallingAgent(MultiStepAgent):
             raise
         except Exception as exc:  # noqa: BLE001
             raise AgentGenerationError(f"生成动作时出错:\n{exc}") from exc
+
+        memory_step.model_input_messages = input_messages
+        if trimmed:
+            memory_step.trimmed_for_context = True
 
         memory_step.model_output_message = chat_message
         memory_step.model_output = chat_message.to_text()
@@ -717,10 +906,14 @@ class ToolCallingAgent(MultiStepAgent):
                 yield from self._execute_tool_calls_sequential(tool_calls, results, observations)
         except AgentError:
             # 与串行语义一致：把已完成的部分写进记忆，再交给上层回灌给模型
-            memory_step.observations = _join_observations(tool_calls, observations)
+            memory_step.observations = self._cap_observation(
+                _join_observations(tool_calls, observations)
+            )
             raise
 
-        memory_step.observations = _join_observations(tool_calls, observations)
+        memory_step.observations = self._cap_observation(
+            _join_observations(tool_calls, observations)
+        )
 
         final_call = next((call for call in tool_calls if call.name == "final_answer"), None)
         if final_call is not None:
@@ -769,7 +962,7 @@ class ToolCallingAgent(MultiStepAgent):
             else:
                 result = self.execute_tool_call(tool_call.name, tool_call.arguments)
 
-            observation = str(result).strip()
+            observation = self._trim_tool_output(tool_call.name, str(result).strip())
             results[tool_call.id] = result
             observations[tool_call.id] = observation
 
@@ -810,7 +1003,7 @@ class ToolCallingAgent(MultiStepAgent):
             for future in as_completed(futures):
                 tool_call = futures[future]
                 result = future.result()          # AgentError 会在这里重新抛出
-                observation = str(result).strip()
+                observation = self._trim_tool_output(tool_call.name, str(result).strip())
                 results[tool_call.id] = result
                 observations[tool_call.id] = observation
 
@@ -963,9 +1156,6 @@ class CodeAgent(MultiStepAgent):
     # ---- 单步 ----
 
     def _step_stream(self, memory_step: ActionStep) -> Generator[Any, None, None]:
-        input_messages = self.write_memory_to_messages()
-        memory_step.model_input_messages = input_messages
-
         stop_sequences = ["Observation:", "Calling tools:"]
         opening, closing = self.code_block_tags
         # 只有当 closing 不是 opening 的子串时，才能把 closing 当停止符。
@@ -976,11 +1166,17 @@ class CodeAgent(MultiStepAgent):
 
         # ---- 1) 调模型（不传 tools：动作是代码，不是 function call）----
         try:
-            chat_message = self.model.generate(input_messages, stop_sequences=stop_sequences)
+            chat_message, input_messages, trimmed = self._generate_guarded(
+                self.write_memory_to_messages,
+                stop_sequences=stop_sequences,
+            )
         except AgentGenerationError:
             raise
         except Exception as exc:  # noqa: BLE001
             raise AgentGenerationError(f"生成代码动作时出错:\n{exc}") from exc
+
+        memory_step.model_input_messages = input_messages
+        memory_step.trimmed_for_context = trimmed
 
         output_text = chat_message.to_text() or ""
 
@@ -1029,6 +1225,8 @@ class CodeAgent(MultiStepAgent):
         observation = "Execution logs:\n" + code_output.logs
         truncated_output = truncate_content(str(code_output.output))
         observation += "\nLast output from code snippet:\n" + truncated_output
+        # P1：单步观测总量上限（代码里 print 一堆检索结果时最有效）
+        observation = self._cap_observation(observation)
         memory_step.observations = observation
         memory_step.action_output = code_output.output
 

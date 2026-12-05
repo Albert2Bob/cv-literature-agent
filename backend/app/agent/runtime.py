@@ -40,6 +40,7 @@ from typing import Any, Iterator
 
 from app.agent.agents import CodeAgent, MultiStepAgent, ToolCallingAgent
 from app.agent.bridge import build_agent_tools
+from app.agent.condense import HistoryCondenser
 from app.agent.managed import DelegationLimits
 from app.agent.memory import ActionStep, FinalAnswerStep, PlanningStep
 from app.agent.models import OpenAIServerModel
@@ -188,6 +189,40 @@ SCOUT_INSTRUCTIONS = """\
 按主 Agent 给的 task 组织，尽量详细；不确定的地方明确标注「不确定」。"""
 
 
+def _context_budget_kwargs() -> dict[str, Any]:
+    """
+    上下文预算的统一配置出口。
+
+    单独抽出来是因为它要同时喂给**主 Agent 与检索子 Agent**：
+    子 Agent 的检索返回往往比主 Agent 更长，如果不带同一套策略，
+    子 Agent 自己会先撞窗口，父层只看到一句失败报告。
+    """
+    return {
+        "observation_masking": Config.AGENT_OBS_MASKING,
+        "keep_last_observations": Config.AGENT_OBS_KEEP_LAST,
+        "observation_max_chars": Config.AGENT_OBS_MAX_CHARS,
+        "context_window": Config.AGENT_CONTEXT_WINDOW,
+    }
+
+
+def _make_condenser(model) -> HistoryCondenser | None:
+    """
+    按配置造历史压缩器（P2）。
+
+    默认返回 None：压缩要额外花一次模型调用，只有把 `AGENT_COMPACT` 打开、
+    且实测「掩码后仍经常触顶」时才值得启用。
+    """
+    if not Config.AGENT_COMPACT:
+        return None
+    return HistoryCondenser(
+        model=model,
+        window_tokens=Config.AGENT_CONTEXT_WINDOW,
+        trigger_ratio=Config.AGENT_COMPACT_TRIGGER,
+        max_failures=Config.AGENT_COMPACT_MAX_FAILURES,
+        keep_last_steps=Config.AGENT_OBS_KEEP_LAST,
+    )
+
+
 def _build_delegation(
     tools: list[Any],
 ) -> tuple[list[Any], list[Any], DelegationLimits]:
@@ -212,9 +247,10 @@ def _build_delegation(
         return tools, [], limits
 
     parent_tools = [tool for tool in tools if tool.name not in _SCOUT_TOOL_NAMES]
+    scout_model = build_model()
     scout = ToolCallingAgent(
         tools=scout_tools,
-        model=build_model(),
+        model=scout_model,
         instructions=SCOUT_INSTRUCTIONS,
         max_steps=Config.AGENT_DELEGATION_STEPS,
         planning_interval=None,
@@ -225,6 +261,9 @@ def _build_delegation(
             "当任务需要外部论文、最新进展或参考文献时调用它。"
         ),
         delegation_limits=limits,
+        # 子 Agent 同样受上下文预算约束（检索返回是最大的观测来源）
+        **_context_budget_kwargs(),
+        condenser=_make_condenser(scout_model),
         # 子 Agent 同样是 ToolCallingAgent：检索多条关键词时可以并行
         parallel_tools=Config.AGENT_PARALLEL_TOOLS,
         parallel_max=Config.AGENT_PARALLEL_MAX,
@@ -232,7 +271,7 @@ def _build_delegation(
     return parent_tools, [scout], limits
 
 
-def build_engine(engine_key: str, context: str = "") -> Any:
+def build_engine(engine_key: str, context: str = "", guest: bool = False) -> Any:
     """
     按 key 构造引擎。
 
@@ -250,12 +289,22 @@ def build_engine(engine_key: str, context: str = "") -> Any:
     if engine_key == "react":
         from app.routes.cv_agent import build_agent
 
-        return build_agent(context)
+        return build_agent(context, guest=True) if guest else build_agent(context)
 
-    tools = build_agent_tools()
+    if guest:
+        if engine_key == "code":
+            raise ValueError("访客不能使用代码引擎")
+        from app.llm.agent import get_time
+        from app.agent.bridge import from_langchain_tools
+        tools = from_langchain_tools([get_time])
+    else:
+        tools = build_agent_tools()
     if not tools:
         log.warning("工具装配为空，%s 将在无工具情况下运行", engine_key)
-    parent_tools, managed_agents, delegation_limits = _build_delegation(tools)
+    if guest:
+        parent_tools, managed_agents, delegation_limits = tools, [], DelegationLimits(max_delegations=0)
+    else:
+        parent_tools, managed_agents, delegation_limits = _build_delegation(tools)
     log.info("引擎 %s 工具装配完成（主 %d / 子 %s）: %s",
              engine_key, len(parent_tools),
              [agent.name for agent in managed_agents] or "无",
@@ -270,6 +319,9 @@ def build_engine(engine_key: str, context: str = "") -> Any:
         planning_interval=Config.AGENT_PLANNING_INTERVAL or None,
         managed_agents=managed_agents,
         delegation_limits=delegation_limits,
+        # 上下文预算：主 Agent 与子 Agent 共享同一套策略
+        **_context_budget_kwargs(),
+        condenser=_make_condenser(model),
     )
 
     if engine_key == "tool_calling":
@@ -376,6 +428,7 @@ def stream_engine(
     message: str,
     context: str = "",
     session_id: str = "",
+    guest: bool = False,
 ) -> Iterator[str]:
     """
     执行一次对话，产出 SSE 载荷（不带 `data:` 前缀，由 sse_response 包装）。
@@ -389,9 +442,9 @@ def stream_engine(
         yield from _stream_chain(message, context, session_id)
         return
     if engine_key == "react":
-        yield from _stream_react(message, context, session_id)
+        yield from _stream_react(message, context, session_id, guest)
         return
-    yield from _stream_multistep(engine_key, message, context, session_id)
+    yield from _stream_multistep(engine_key, message, context, session_id, guest)
 
 
 # ---------------------------- chain ----------------------------
@@ -415,10 +468,10 @@ def _stream_chain(message: str, context: str, session_id: str) -> Iterator[str]:
 
 # ---------------------------- react ----------------------------
 
-def _stream_react(message: str, context: str, session_id: str) -> Iterator[str]:
+def _stream_react(message: str, context: str, session_id: str, guest: bool = False) -> Iterator[str]:
     from app.llm.agent import stream_agent
 
-    executor = build_engine("react", context)
+    executor = build_engine("react", context, guest=True) if guest else build_engine("react", context)
     yield _meta_event("react", len(getattr(executor, "tools", []) or []))
 
     final_answer = ""
@@ -459,8 +512,8 @@ def _render_child_event(agent_name: str, inner: Any) -> Iterator[str]:
         yield f"[WARN] {prefix}{inner}"
 
 
-def _stream_multistep(engine_key: str, message: str, context: str, session_id: str) -> Iterator[str]:
-    agent: MultiStepAgent = build_engine(engine_key, context)
+def _stream_multistep(engine_key: str, message: str, context: str, session_id: str, guest: bool = False) -> Iterator[str]:
+    agent: MultiStepAgent = build_engine(engine_key, context, guest=True) if guest else build_engine(engine_key, context)
     delegated = [managed.name for managed in agent.managed_agents.values()]
     yield _meta_event(
         engine_key,
@@ -535,9 +588,23 @@ def _stream_multistep(engine_key: str, message: str, context: str, session_id: s
         return
 
     elapsed = time.perf_counter() - started
-    log.success("引擎 %s 执行完成: session=%s 步数=%d 输出=%d 字 耗时=%.1fs",
-                engine_key, session_id or "(无)", len(agent.memory.steps),
-                len(final_answer), elapsed)
+    # 上下文占用：峰值 prompt 是「会不会超窗」的直接指标，压缩次数是「P2 是否真的起作用」
+    peak_prompt = max(
+        (
+            sum(len(m.to_text()) for m in step.model_input_messages)
+            for step in agent.memory.steps
+            if getattr(step, "model_input_messages", None)
+        ),
+        default=0,
+    )
+    log.success(
+        "引擎 %s 执行完成: session=%s 步数=%d 输出=%d 字 耗时=%.1fs "
+        "峰值prompt=%d字符(≈%d token, 占窗口%.0f%%) 压缩=%d次",
+        engine_key, session_id or "(无)", len(agent.memory.steps),
+        len(final_answer), elapsed, peak_prompt, peak_prompt // 2,
+        (peak_prompt / 2) / max(Config.AGENT_CONTEXT_WINDOW, 1) * 100,
+        agent.memory.compaction_count,
+    )
 
     _persist_assistant(session_id, final_answer, engine_key)
 

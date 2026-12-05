@@ -312,8 +312,8 @@ def make_agent(system_prompt, context="", extra_tools=None):
         verbose=False,
         handle_parsing_errors=True,
         max_iterations=15,
-        early_stopping_method="generate",
-        max_execution_time=90,
+        early_stopping_method="force",
+        max_execution_time=600,
     )
 
 
