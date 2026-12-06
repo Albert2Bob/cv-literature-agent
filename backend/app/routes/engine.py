@@ -22,6 +22,7 @@ from app.agent.runtime import ENGINE_CATALOG, ENGINE_KEYS, stream_engine
 from app.config import Config
 from app.logging_conf import get_logger, shorten
 from app.utils.sse import sse_response
+from app.auth import login_required, authorize_chat, is_guest
 
 engine_bp = Blueprint("engine", __name__)
 
@@ -36,15 +37,16 @@ DEFAULT_ENGINE = "react"
 # ==============================================================
 
 @engine_bp.route("/api/ai/engines", methods=["GET"])
+@login_required
 def list_engines():
     """返回全部引擎元数据（前端渲染引擎卡片/切换器用）。"""
     data = []
     for item in ENGINE_CATALOG:
         entry = dict(item)
         # code 引擎被配置关闭时，前端仍展示卡片，但禁用「进入」并说明原因
-        if item["key"] == "code" and not Config.AGENT_CODE_EXEC:
+        if item["key"] == "code" and (is_guest() or not Config.AGENT_CODE_EXEC):
             entry["available"] = False
-            entry["unavailable_reason"] = "代码执行已在服务端关闭（AGENT_CODE_EXEC=0）"
+            entry["unavailable_reason"] = "访客暂不能使用 CodeAgent" if is_guest() else "代码执行已在服务端关闭（AGENT_CODE_EXEC=0）"
         else:
             entry["available"] = True
         data.append(entry)
@@ -62,6 +64,7 @@ def list_engines():
 # ==============================================================
 
 @engine_bp.route("/api/ai/engine/chat", methods=["GET"])
+@login_required
 def chat():
     engine = (request.args.get("engine") or DEFAULT_ENGINE).strip()
     message = (request.args.get("message") or "").strip()
@@ -78,9 +81,13 @@ def chat():
             "available": ENGINE_KEYS,
         }, 400
 
-    if engine == "code" and not Config.AGENT_CODE_EXEC:
+    if engine == "code" and (is_guest() or not Config.AGENT_CODE_EXEC):
         log.warning("code 引擎已被配置关闭，拒绝请求")
         return {"error": "代码执行引擎已在服务端关闭（AGENT_CODE_EXEC=0）"}, 403
+
+    denied = authorize_chat(session_id)
+    if denied is not None:
+        return denied
 
     context = ""
     if session_id:
@@ -94,4 +101,4 @@ def chat():
     else:
         log.info("引擎对话（单轮）: engine=%s 问题=%r", engine, shorten(message, 40))
 
-    return sse_response(stream_engine, engine, message, context, session_id)
+    return sse_response(stream_engine, engine, message, context, session_id, guest=is_guest())
