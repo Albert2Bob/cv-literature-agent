@@ -19,6 +19,7 @@ from app.config import Config
 from app.llm import llm
 from app.logging_conf import get_logger, shorten
 from app.utils.sse import sse_response
+from app.auth import login_required, authorize_chat, is_guest
 
 log = get_logger("routes.cv_agent")
 
@@ -27,7 +28,16 @@ cv_agent_bp = Blueprint("cv_agent", __name__)
 # ==============================================================
 #  System Prompt：CV 科研问答智能体
 # ==============================================================
-SYSTEM_PROMPT = """你是「AI 科研问答智能体」，服务于计算机视觉与深度学习方向的研究人员。
+# 关闭知识库时必须同步改提示词：否则模型仍会反复调用一个不存在的工具，
+# 把步数浪费在无意义的 [WARN] 上（这是关闭 RAG 最容易漏的一处）。
+_RAG_RULE = (
+    "2. 涉及知识库中的方法原理与经验技巧时，调用 `cv_rag_search` 获取依据后再作答。"
+    if Config.RAG_ENABLED else
+    "2. 本地知识库已关闭，不要尝试调用 `cv_rag_search`；需要外部依据时改用 arXiv / "
+    "Semantic Scholar 检索工具，或明确说明该结论基于通用领域知识、未做文献核对。"
+)
+
+SYSTEM_PROMPT = f"""你是「AI 科研问答智能体」，服务于计算机视觉与深度学习方向的研究人员。
 
 【定位】
 你不是一个只会闲聊的助手，而是能调用工具、查知识库、查论文、按流程办事的科研助理。
@@ -41,7 +51,7 @@ SYSTEM_PROMPT = """你是「AI 科研问答智能体」，服务于计算机视�
 【工作原则】
 1. 先判断是否需要外部信息：涉及具体论文、最新进展、数据集指标时，优先调用检索工具，
    不要凭记忆编造论文标题、作者、年份或数值。
-2. 涉及知识库中的方法原理与经验技巧时，调用 `cv_rag_search` 获取依据后再作答。
+{_RAG_RULE}
 3. 涉及算力可行性时，可调用 `gpu_status` 查看本机 GPU 情况。
 4. 涉及计算（参数量、FLOPs、显存、指标换算）时，调用 `calc` 而不是心算。
 5. 当请求需要多步骤结构化产出（精读报告、实验方案、方法对比、审稿意见）时，
@@ -70,6 +80,8 @@ _skill_middleware = SkillsMiddleware(sources=[Config.SKILLS_DIR])
 
 def _load_rag_tools():
     """加载 RAG 检索工具；知识库或依赖不可用时返回空列表。"""
+    if not Config.RAG_ENABLED:
+        return []
     try:
         from app.llm.rag import RAG_TOOLS
         return list(RAG_TOOLS)
@@ -91,10 +103,13 @@ def _load_mcp_tools():
         return []
 
 
-def build_agent(context=""):
+def build_agent(context="", guest=False):
     """按当前可用性装配工具并创建 AgentExecutor。"""
     from app.llm.agent import calc, get_time, gpu_status
     from app.llm.skill_middleware import create_agent
+
+    if guest:
+        return create_agent("你是科研问答助手。访客模式不提供知识库、文件和代码工具。", middleware=[], extra_tools=[get_time], context=context)
 
     extra_tools = [get_time, calc, gpu_status]
     extra_tools += _load_rag_tools()
@@ -118,6 +133,7 @@ def build_agent(context=""):
 # ==============================================================
 
 @cv_agent_bp.route("/api/ai/cv_agent/chat")
+@login_required
 def chat():
     message = (request.args.get("message") or "").strip()
     session_id = request.args.get("session_id", "")
@@ -125,6 +141,10 @@ def chat():
     if not message:
         log.warning("CV 智能体请求缺少 message 参数，已拒绝")
         return {"error": "message is required"}, 400
+
+    denied = authorize_chat(session_id)
+    if denied is not None:
+        return denied
 
     context = ""
     if session_id:
@@ -137,6 +157,6 @@ def chat():
     else:
         log.info("CV 智能体（单轮，无会话历史）: 问题=%r", shorten(message, 40))
 
-    executor = build_agent(context)
+    executor = build_agent(context, guest=is_guest())
     from app.llm.agent import stream_agent
     return sse_response(stream_agent, executor, message, session_id, llm)

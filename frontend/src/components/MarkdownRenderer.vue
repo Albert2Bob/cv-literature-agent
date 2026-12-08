@@ -1,5 +1,5 @@
 <template>
-  <div class="markdown-body" v-html="html"></div>
+  <div class="markdown-body" @click="copyCode" v-html="html"></div>
 </template>
 
 <script setup>
@@ -10,6 +10,15 @@ const props = defineProps({
 })
 
 const html = computed(() => renderMarkdown(props.content || ""))
+
+async function copyCode(event) {
+  const button = event.target.closest('.markdown-copy')
+  if (!button) return
+  const code = button.parentElement?.querySelector('code')?.textContent || ''
+  try { await navigator.clipboard.writeText(code); button.textContent = '已复制' }
+  catch { button.textContent = '复制失败' }
+  setTimeout(() => { button.textContent = '复制代码' }, 2000)
+}
 
 function escapeHtml(text) {
   return text
@@ -28,7 +37,11 @@ function inline(text) {
   // Italic *text*  (but not ** already handled)
   t = t.replace(/\*(?!\*)(.+?)\*/g, "<em>$1</em>")
   // Links [text](url)
-  t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank">$1</a>')
+  t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) => {
+    return /^(https?:\/\/|mailto:)/i.test(url)
+      ? `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
+      : label
+  })
   return t
 }
 
@@ -77,6 +90,14 @@ function renderTable(rows) {
   return html
 }
 
+// 代码块整体输出：去掉首尾多余空行，且不经过 out.join("\n")，
+// 否则每一行后面会再被插入一个换行，行距直接翻倍。
+function flushCode(lines) {
+  const body = lines.slice()
+  while (body.length && !body[body.length - 1].trim()) body.pop()
+  return '<div class="markdown-code"><button type="button" class="markdown-copy">复制代码</button><pre><code>' + body.join("\n") + '</code></pre></div>'
+}
+
 function renderMarkdown(text) {
   if (!text) return ""
   const escaped = escapeHtml(text.trim())
@@ -85,6 +106,7 @@ function renderMarkdown(text) {
   const out = []
   let inList = null      // "ol" | "ul" | null
   let inCodeBlock = false
+  let codeLines = []
 
   for (let i = 0; i < lines.length; i++) {
     let raw = lines[i]
@@ -93,17 +115,18 @@ function renderMarkdown(text) {
     // ---------- code block toggle ----------
     if (trimmed.startsWith("```")) {
       if (inCodeBlock) {
-        out.push("</code></pre>")
+        out.push(flushCode(codeLines))
+        codeLines = []
         inCodeBlock = false
       } else {
         if (inList) { out.push("</" + inList + ">"); inList = null }
-        out.push("<pre><code>")
         inCodeBlock = true
       }
       continue
     }
     if (inCodeBlock) {
-      out.push(trimmed + "\n")
+      // 原样保留缩进与空行：代码块里每一行都不做 trim
+      codeLines.push(raw)
       continue
     }
 
@@ -172,7 +195,7 @@ function renderMarkdown(text) {
     out.push("<p>" + inline(raw) + "</p>")
   }
 
-  if (inCodeBlock) out.push("</code></pre>")
+  if (inCodeBlock) out.push(flushCode(codeLines))
   if (inList) out.push("</" + inList + ">")
 
   return out.join("\n")
@@ -206,8 +229,8 @@ function renderMarkdown(text) {
   font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
 }
 .markdown-body pre {
-  color: #dce7f7;
-  background: #17243a;
+  color: #e8f0fb;
+  background: #16243b;
   padding: 14px 16px;
   border-radius: 9px;
   overflow-x: auto;
@@ -216,6 +239,8 @@ function renderMarkdown(text) {
   line-height: 1.4;
 }
 .markdown-body pre code {
+  /* 必须继承 pre 的浅色文字：行内 code 的深蓝在深色底上几乎看不见 */
+  color: inherit;
   background: none;
   padding: 0;
   border-radius: 0;

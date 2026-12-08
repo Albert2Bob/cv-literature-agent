@@ -54,8 +54,8 @@ def create_app():
 
     log.info("正在初始化 %s (%s)", Config.SYSTEM_TITLE, Config.SYSTEM_NAME)
     log.debug("配置详情: 后端端口=%s 数据库=%s@%s:%s/%s LLM=%s 日志级别=%s",
-              Config.BACKEND_PORT, Config.MYSQL_USER, Config.MYSQL_HOST,
-              Config.MYSQL_PORT, Config.MYSQL_DB, Config.DEEPSEEK_MODEL, Config.LOG_LEVEL)
+              Config.BACKEND_PORT, Config.PG_USER, Config.PG_HOST,
+              Config.PG_PORT, Config.PG_DB, Config.DEEPSEEK_MODEL, Config.LOG_LEVEL)
     log.debug("DeepSeek API Key: %s", mask_secret(Config.DEEPSEEK_API_KEY))
 
     # ---------- 启动自检 ----------
@@ -76,34 +76,49 @@ def create_app():
 
     # ---------- 初始化数据库表 ----------
     # 数据库不可用时只告警、不阻断启动，方便先验证服务骨架。
+    # 注意：RAG 关闭时不建 rag_* 表，因此也不需要安装 pgvector 扩展。
     try:
         with app.app_context():
             from app.auth import init_db
             from app.chat_history import init_tables as init_chat_tables
-            from app.rag_store import init_rag_tables
             init_db()
             init_chat_tables()
-            init_rag_tables()
-        log.success("数据库表初始化完成 "
-                    "(users / sessions / chat_messages / chat_summaries / rag_documents / rag_chunks)")
+            if Config.RAG_ENABLED:
+                from app.rag_store import init_rag_tables
+                init_rag_tables()
+            from app.guest_cleanup import start_guest_cleanup
+            start_guest_cleanup(Config.GUEST_CLEANUP_INTERVAL_SECONDS)
+        log.success(
+            "数据库表初始化完成 (users / sessions / chat_messages / chat_summaries%s)",
+            " / rag_documents / rag_chunks[embedding] / rag_index_meta" if Config.RAG_ENABLED else "",
+        )
+        log.success("PostgreSQL 连接池: min=%s max=%s timeout=%ss",
+                    Config.PG_POOL_MIN, Config.PG_POOL_MAX, Config.PG_POOL_TIMEOUT)
     except Exception as exc:  # noqa: BLE001 - 启动期需吞掉任何连接异常
         log.critical("数据库初始化失败，服务仍会启动但持久化功能不可用: %s", exc)
 
-    # ---------- 同步 RAG 知识库（MySQL ↔ Chroma） ----------
-    # 首次启动会把 documents/ 里的存量 Markdown 导入 MySQL 并建向量库；
-    # 之后每次启动以 MySQL 为准，索引有效时只恢复内存索引不重算向量。
+    # ---------- 同步 RAG 知识库（PostgreSQL + pgvector） ----------
+    # 首次启动会把 documents/ 里的存量 Markdown 导入 PostgreSQL 并生成向量；
+    # 之后每次启动以 PostgreSQL 为准，索引有效时只恢复内存索引不重算向量。
     # 失败不阻断启动：检索时还会再尝试一次。
-    try:
-        with app.app_context():
-            from app.rag_manager import ensure_knowledge_base
-            info = ensure_knowledge_base(verbose=False)
-            if info.get("source") == "empty":
-                log.info("RAG 知识库为空，可到「RAG 文件管理」页面上传文档")
-            else:
-                log.success("RAG 知识库就绪: %s 个文档 / %s 个切片 (来源=%s)",
-                            info.get("documents"), info.get("chunks"), info.get("source"))
-    except Exception as exc:  # noqa: BLE001
-        log.error("RAG 知识库同步失败，检索时会重试: %s", exc, exc_info=True)
+    #
+    # RAG_ENABLED=0 时整段跳过：不 import app.llm.rag（它会连带加载 torch），
+    # 这是小内存机器上最大的一笔内存节省。
+    if Config.RAG_ENABLED:
+        try:
+            with app.app_context():
+                from app.rag_manager import ensure_knowledge_base
+                info = ensure_knowledge_base(verbose=False)
+                if info.get("source") == "empty":
+                    log.info("RAG 知识库为空，可到「RAG 文件管理」页面上传文档")
+                else:
+                    log.success("RAG 知识库就绪: %s 个文档 / %s 个切片 (来源=%s)",
+                                info.get("documents"), info.get("chunks"), info.get("source"))
+        except Exception as exc:  # noqa: BLE001
+            log.error("RAG 知识库同步失败，检索时会重试: %s", exc, exc_info=True)
+    else:
+        log.warning("RAG 知识库已关闭（RAG_ENABLED=0）：不加载向量 / 重排模型，"
+                    "cv_rag_search 与 /api/rag/* 均不可用；外部论文检索不受影响")
 
     # ---------- 请求日志中间件 ----------
     @app.before_request
@@ -195,13 +210,14 @@ def create_app():
     from app.routes.session import session_bp
     from app.routes.paper_reader import paper_bp
     from app.routes.cv_agent import cv_agent_bp
-    from app.routes.rag import rag_bp
     from app.routes.engine import engine_bp
     app.register_blueprint(auth_bp)
     app.register_blueprint(session_bp)
     app.register_blueprint(paper_bp)
     app.register_blueprint(cv_agent_bp)
-    app.register_blueprint(rag_bp)
+    if Config.RAG_ENABLED:
+        from app.routes.rag import rag_bp
+        app.register_blueprint(rag_bp)
     app.register_blueprint(engine_bp)
 
     registered = sorted(
@@ -237,6 +253,7 @@ def create_app():
             },
             "llm": Config.DEEPSEEK_MODEL,
             "redis": redis_status,
+            "rag": Config.RAG_ENABLED,
         }
         return jsonify(body), 200 if redis_status == "ok" else 503
 

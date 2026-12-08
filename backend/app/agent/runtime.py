@@ -19,8 +19,9 @@
 
 ### SSE 事件协议（新增，与老事件兼容）
 
-    [META]   {...}          引擎元信息（名称 / 工具数 / 最大步数）
+    [META]   {...}          引擎元信息（名称 / 工具数 / 最大步数 / 子 Agent / 计划开关）
     [THINK]  文本            模型本轮的推理
+    [THINK]  [子Agent] 文本  子 Agent 的推理（managed agents；PLAN/STEP/WARN 同理）
     [PLAN]   文本            计划（planning_interval > 0）
     [CODE]   代码            本步要执行的 Python 代码（仅 code 引擎）
     [STEP]   文本            工具调用 + 观察结果（多行）
@@ -39,10 +40,12 @@ from typing import Any, Iterator
 
 from app.agent.agents import CodeAgent, MultiStepAgent, ToolCallingAgent
 from app.agent.bridge import build_agent_tools
+from app.agent.condense import HistoryCondenser
+from app.agent.managed import DelegationLimits
 from app.agent.memory import ActionStep, FinalAnswerStep, PlanningStep
 from app.agent.models import OpenAIServerModel
 from app.agent.prompts import RESEARCH_INSTRUCTIONS
-from app.agent.types import ActionOutput, ModelOutput, ToolCall, ToolOutput
+from app.agent.types import ActionOutput, ModelOutput, SubAgentEvent, ToolCall, ToolOutput
 from app.config import Config
 from app.logging_conf import get_logger, shorten
 
@@ -104,9 +107,9 @@ ENGINE_CATALOG: list[dict[str, Any]] = [
         ),
         "mechanism": "Memory → LLM(tool_calls) → 校验 → 工具 → 结构化记忆 → 循环",
         "badge": "推荐",
-        "strengths": ["参数结构化，不用 JSON-in-string", "可并行/多工具调用", "步骤可回放"],
+        "strengths": ["参数结构化，不用 JSON-in-string", "可并行/多工具调用", "可委派检索子 Agent"],
         "use_cases": ["多工具串联", "知识库 + 论文检索", "算力/参数计算"],
-        "tools_hint": "全部工具（JSON Schema）",
+        "tools_hint": "主 Agent 工具（JSON Schema）+ 检索子 Agent",
     },
     {
         "key": "code",
@@ -123,9 +126,9 @@ ENGINE_CATALOG: list[dict[str, Any]] = [
         ),
         "mechanism": "Memory → LLM(Thought+Code) → 受限执行器 → Observation → 循环",
         "badge": "最强编排",
-        "strengths": ["一次代码编排多个工具", "中间计算不占对话轮次", "复杂任务步数更少"],
+        "strengths": ["一次代码编排多个工具", "中间计算不占对话轮次", "可委派检索子 Agent"],
         "use_cases": ["方法对比矩阵", "实验方案 + 显存估算", "批量检索后排序过滤", "数据整理"],
-        "tools_hint": "全部工具（Python 函数）",
+        "tools_hint": "主 Agent 工具（Python 函数）+ 检索子 Agent",
     },
 ]
 
@@ -169,12 +172,111 @@ def build_model() -> OpenAIServerModel:
 #  引擎工厂
 # ==============================================================
 
-def build_engine(engine_key: str, context: str = "") -> Any:
+# 交给子 Agent 的工具：外部检索是「噪声最大、返回最长、调用次数最多」的一类，
+# 放在子 Agent 里做，父 Agent 的上下文只留一份结论报告。
+_SCOUT_TOOL_NAMES = {"search_arxiv", "search_semantic_scholar"}
+
+SCOUT_INSTRUCTIONS = """\
+你是主 Agent 的文献检索子 Agent。只负责一件事：把检索做扎实，把结果整理清楚。
+
+【职责】
+- 用 search_arxiv / search_semantic_scholar 检索论文，必要时调整关键词与数量；
+- 把「标题 / 作者 / 年份 / 会议或期刊 / 一句话要点 / 与任务的相关性」整理成清单；
+- 只写检索结果里真实存在的信息，不凭记忆补全标题、作者或数字；
+- 检索不到就如实说明「没有检索到」，并给出你试过的关键词。
+
+【产出】
+按主 Agent 给的 task 组织，尽量详细；不确定的地方明确标注「不确定」。"""
+
+
+def _context_budget_kwargs() -> dict[str, Any]:
+    """
+    上下文预算的统一配置出口。
+
+    单独抽出来是因为它要同时喂给**主 Agent 与检索子 Agent**：
+    子 Agent 的检索返回往往比主 Agent 更长，如果不带同一套策略，
+    子 Agent 自己会先撞窗口，父层只看到一句失败报告。
+    """
+    return {
+        "observation_masking": Config.AGENT_OBS_MASKING,
+        "keep_last_observations": Config.AGENT_OBS_KEEP_LAST,
+        "observation_max_chars": Config.AGENT_OBS_MAX_CHARS,
+        "context_window": Config.AGENT_CONTEXT_WINDOW,
+    }
+
+
+def _make_condenser(model) -> HistoryCondenser | None:
+    """
+    按配置造历史压缩器（P2）。
+
+    默认返回 None：压缩要额外花一次模型调用，只有把 `AGENT_COMPACT` 打开、
+    且实测「掩码后仍经常触顶」时才值得启用。
+    """
+    if not Config.AGENT_COMPACT:
+        return None
+    return HistoryCondenser(
+        model=model,
+        window_tokens=Config.AGENT_CONTEXT_WINDOW,
+        trigger_ratio=Config.AGENT_COMPACT_TRIGGER,
+        max_failures=Config.AGENT_COMPACT_MAX_FAILURES,
+        keep_last_steps=Config.AGENT_OBS_KEEP_LAST,
+    )
+
+
+def _build_delegation(
+    tools: list[Any],
+) -> tuple[list[Any], list[Any], DelegationLimits]:
+    """
+    按配置切工具、造子 Agent。
+
+    返回 (留给主 Agent 的工具, 子 Agent 列表, 委派预算)。关闭委派或检索工具不可用时，
+    原样返回全部工具、空列表（主 Agent 行为与未启用时完全一致）。
+    """
+    limits = DelegationLimits(
+        max_delegations=Config.AGENT_DELEGATION_MAX,
+        max_child_steps=Config.AGENT_DELEGATION_STEPS,
+        timeout_seconds=Config.AGENT_DELEGATION_TIMEOUT,
+    )
+    if not Config.AGENT_MANAGED_AGENTS:
+        return tools, [], limits
+
+    scout_tools = [tool for tool in tools if tool.name in _SCOUT_TOOL_NAMES]
+    if not scout_tools:
+        # MCP 没起来时检索工具不存在，此时委派没有意义
+        log.info("委派已开启，但检索工具不可用（MCP 未启动），跳过子 Agent")
+        return tools, [], limits
+
+    parent_tools = [tool for tool in tools if tool.name not in _SCOUT_TOOL_NAMES]
+    scout_model = build_model()
+    scout = ToolCallingAgent(
+        tools=scout_tools,
+        model=scout_model,
+        instructions=SCOUT_INSTRUCTIONS,
+        max_steps=Config.AGENT_DELEGATION_STEPS,
+        planning_interval=None,
+        name="literature_scout",
+        description=(
+            "外部文献检索子 Agent：在 arXiv / Semantic Scholar 上检索论文，"
+            "并把结果整理成「标题 / 作者 / 年份 / 要点 / 相关性」清单。"
+            "当任务需要外部论文、最新进展或参考文献时调用它。"
+        ),
+        delegation_limits=limits,
+        # 子 Agent 同样受上下文预算约束（检索返回是最大的观测来源）
+        **_context_budget_kwargs(),
+        condenser=_make_condenser(scout_model),
+        # 子 Agent 同样是 ToolCallingAgent：检索多条关键词时可以并行
+        parallel_tools=Config.AGENT_PARALLEL_TOOLS,
+        parallel_max=Config.AGENT_PARALLEL_MAX,
+    )
+    return parent_tools, [scout], limits
+
+
+def build_engine(engine_key: str, context: str = "", guest: bool = False) -> Any:
     """
     按 key 构造引擎。
 
     chain 返回 LCEL Runnable；react 返回 AgentExecutor；
-    tool_calling / code 返回 MultiStepAgent 实例。
+    tool_calling / code 返回 MultiStepAgent 实例（可能带一个检索子 Agent）。
     """
     if engine_key not in _CATALOG_BY_KEY:
         raise ValueError(f"未知引擎: {engine_key!r}，可用引擎: {ENGINE_KEYS}")
@@ -187,25 +289,48 @@ def build_engine(engine_key: str, context: str = "") -> Any:
     if engine_key == "react":
         from app.routes.cv_agent import build_agent
 
-        return build_agent(context)
+        return build_agent(context, guest=True) if guest else build_agent(context)
 
-    tools = build_agent_tools()
+    if guest:
+        if engine_key == "code":
+            raise ValueError("访客不能使用代码引擎")
+        from app.llm.agent import get_time
+        from app.agent.bridge import from_langchain_tools
+        tools = from_langchain_tools([get_time])
+    else:
+        tools = build_agent_tools()
     if not tools:
         log.warning("工具装配为空，%s 将在无工具情况下运行", engine_key)
-    names = [tool.name for tool in tools]
-    log.info("引擎 %s 工具装配完成（%d 个）: %s", engine_key, len(tools), names)
+    if guest:
+        parent_tools, managed_agents, delegation_limits = tools, [], DelegationLimits(max_delegations=0)
+    else:
+        parent_tools, managed_agents, delegation_limits = _build_delegation(tools)
+    log.info("引擎 %s 工具装配完成（主 %d / 子 %s）: %s",
+             engine_key, len(parent_tools),
+             [agent.name for agent in managed_agents] or "无",
+             [tool.name for tool in parent_tools])
 
     model = build_model()
     common = dict(
-        tools=tools,
+        tools=parent_tools,
         model=model,
         instructions=RESEARCH_INSTRUCTIONS,
         max_steps=Config.AGENT_MAX_STEPS,
         planning_interval=Config.AGENT_PLANNING_INTERVAL or None,
+        managed_agents=managed_agents,
+        delegation_limits=delegation_limits,
+        # 上下文预算：主 Agent 与子 Agent 共享同一套策略
+        **_context_budget_kwargs(),
+        condenser=_make_condenser(model),
     )
 
     if engine_key == "tool_calling":
-        return ToolCallingAgent(**common)
+        # 工具并发只对「一轮多 tool_calls」的 tool_calling 引擎有意义
+        return ToolCallingAgent(
+            **common,
+            parallel_tools=Config.AGENT_PARALLEL_TOOLS,
+            parallel_max=Config.AGENT_PARALLEL_MAX,
+        )
 
     # code：受配置开关控制是否允许执行器运行（关闭时把代码动作降级为不可执行）
     return CodeAgent(
@@ -268,7 +393,12 @@ def _format_step(tool_output: ToolOutput) -> str:
     )
 
 
-def _meta_event(engine_key: str, tool_count: int) -> str:
+def _meta_event(
+    engine_key: str,
+    tool_count: int,
+    managed_agents: list[str] | None = None,
+    planning: bool = False,
+) -> str:
     meta = get_engine_meta(engine_key)
     family = meta.get("family", "")
     # 前端用它显示「最多 N 步」：react 的上限写死在 AgentExecutor（15），chain 没有循环
@@ -286,6 +416,9 @@ def _meta_event(engine_key: str, tool_count: int) -> str:
         "tools": tool_count,
         "max_steps": max_steps,
         "model": Config.DEEPSEEK_MODEL,
+        # 委派与计划都是「引擎能力」，前端可以据此显示徽标
+        "managed_agents": managed_agents or [],
+        "planning": planning,
     }
     return "[META] " + json.dumps(payload, ensure_ascii=False)
 
@@ -295,6 +428,7 @@ def stream_engine(
     message: str,
     context: str = "",
     session_id: str = "",
+    guest: bool = False,
 ) -> Iterator[str]:
     """
     执行一次对话，产出 SSE 载荷（不带 `data:` 前缀，由 sse_response 包装）。
@@ -308,9 +442,9 @@ def stream_engine(
         yield from _stream_chain(message, context, session_id)
         return
     if engine_key == "react":
-        yield from _stream_react(message, context, session_id)
+        yield from _stream_react(message, context, session_id, guest)
         return
-    yield from _stream_multistep(engine_key, message, context, session_id)
+    yield from _stream_multistep(engine_key, message, context, session_id, guest)
 
 
 # ---------------------------- chain ----------------------------
@@ -334,10 +468,10 @@ def _stream_chain(message: str, context: str, session_id: str) -> Iterator[str]:
 
 # ---------------------------- react ----------------------------
 
-def _stream_react(message: str, context: str, session_id: str) -> Iterator[str]:
+def _stream_react(message: str, context: str, session_id: str, guest: bool = False) -> Iterator[str]:
     from app.llm.agent import stream_agent
 
-    executor = build_engine("react", context)
+    executor = build_engine("react", context, guest=True) if guest else build_engine("react", context)
     yield _meta_event("react", len(getattr(executor, "tools", []) or []))
 
     final_answer = ""
@@ -351,21 +485,59 @@ def _stream_react(message: str, context: str, session_id: str) -> Iterator[str]:
 
 # ------------------------ tool_calling / code ------------------------
 
-def _stream_multistep(engine_key: str, message: str, context: str, session_id: str) -> Iterator[str]:
-    agent: MultiStepAgent = build_engine(engine_key, context)
-    yield _meta_event(engine_key, len(agent.tools))
+def _render_child_event(agent_name: str, inner: Any) -> Iterator[str]:
+    """
+    把子 Agent 的内部事件渲染成带归属前缀的 SSE 事件。
+
+    复用既有前缀（[THINK]/[PLAN]/[STEP]/[WARN]），只在正文前加 `[子 Agent 名]`，
+    因此前端无需新增事件类型就能看到「谁在干活」：
+
+        [THINK] [literature_scout] 我先按 3DGS 检索三篇论文……
+        [STEP] [literature_scout] 工具: search_arxiv …
+    """
+    prefix = f"[{agent_name}] "
+    if isinstance(inner, ModelOutput):
+        text = inner.text.strip()
+        if text:
+            yield f"[THINK] {prefix}{text}"
+    elif isinstance(inner, PlanningStep):
+        yield f"[PLAN] {prefix}{inner.plan}"
+    elif isinstance(inner, ToolOutput):
+        yield "[STEP] " + prefix + _format_step(inner)
+    elif isinstance(inner, ActionStep):
+        if inner.error is not None:
+            yield f"[WARN] {prefix}第 {inner.step_number} 步未成功：{str(inner.error)[:500]}"
+    elif isinstance(inner, str):
+        # ManagedAgentTool 在失败时会透传一段字符串原因
+        yield f"[WARN] {prefix}{inner}"
+
+
+def _stream_multistep(engine_key: str, message: str, context: str, session_id: str, guest: bool = False) -> Iterator[str]:
+    agent: MultiStepAgent = build_engine(engine_key, context, guest=True) if guest else build_engine(engine_key, context)
+    delegated = [managed.name for managed in agent.managed_agents.values()]
+    yield _meta_event(
+        engine_key,
+        len(agent.tools),
+        managed_agents=delegated,
+        planning=agent.planning_interval is not None,
+    )
 
     task = compose_task(message, context)
     final_answer = ""
     final_emitted = False
     started = time.perf_counter()
 
-    log.info("引擎 %s 开始执行: session=%s 问题=%r 工具=%d 步数上限=%d",
+    log.info("引擎 %s 开始执行: session=%s 问题=%r 主工具=%d 子 Agent=%s 步数上限=%d",
              engine_key, session_id or "(无)", shorten(message, 50),
-             len(agent.tools), agent.max_steps)
+             len(agent.tools), delegated or "无", agent.max_steps)
 
     try:
         for output in agent.run(task):
+            # 0) 子 Agent 的内部事件（透传 + 加归属前缀）
+            if isinstance(output, SubAgentEvent):
+                yield from _render_child_event(output.agent, output.event)
+                continue
+
             # 1) 本步模型输出 → 思考
             if isinstance(output, ModelOutput):
                 if output.text.strip():
@@ -416,9 +588,23 @@ def _stream_multistep(engine_key: str, message: str, context: str, session_id: s
         return
 
     elapsed = time.perf_counter() - started
-    log.success("引擎 %s 执行完成: session=%s 步数=%d 输出=%d 字 耗时=%.1fs",
-                engine_key, session_id or "(无)", len(agent.memory.steps),
-                len(final_answer), elapsed)
+    # 上下文占用：峰值 prompt 是「会不会超窗」的直接指标，压缩次数是「P2 是否真的起作用」
+    peak_prompt = max(
+        (
+            sum(len(m.to_text()) for m in step.model_input_messages)
+            for step in agent.memory.steps
+            if getattr(step, "model_input_messages", None)
+        ),
+        default=0,
+    )
+    log.success(
+        "引擎 %s 执行完成: session=%s 步数=%d 输出=%d 字 耗时=%.1fs "
+        "峰值prompt=%d字符(≈%d token, 占窗口%.0f%%) 压缩=%d次",
+        engine_key, session_id or "(无)", len(agent.memory.steps),
+        len(final_answer), elapsed, peak_prompt, peak_prompt // 2,
+        (peak_prompt / 2) / max(Config.AGENT_CONTEXT_WINDOW, 1) * 100,
+        agent.memory.compaction_count,
+    )
 
     _persist_assistant(session_id, final_answer, engine_key)
 

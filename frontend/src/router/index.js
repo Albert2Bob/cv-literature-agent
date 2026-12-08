@@ -1,9 +1,20 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { ENGINE_MAP } from '../engines'
+import { verifySession } from '../api'
 
 const publicRoutes = ['Login', 'Register']
 
 const routes = [
+  {
+    path: '/chat/new', name: 'NewChat',
+    component: () => import('../views/NewChat.vue'),
+    meta: { title: '新建对话 - AI 科研问答系统' }
+  },
+  {
+    path: '/conversations', name: 'Conversations',
+    component: () => import('../views/AllSessions.vue'),
+    meta: { title: '全部对话 - AI 科研问答系统' }
+  },
   {
     path: '/login',
     name: 'Login',
@@ -84,7 +95,10 @@ const routes = [
     path: '/rag-documents',
     name: 'RagDocuments',
     component: () => import('../views/RagDocuments.vue'),
-    meta: { title: 'RAG 文件管理 - AI 科研问答系统' }
+    meta: { title: 'RAG 文件管理 - AI 科研问答系统' },
+    // 后端 RAG_ENABLED=0 时构建（VITE_RAG_ENABLED=0），该页面直接回首页，
+    // 避免落到一个所有接口都 404 的空页面。
+    beforeEnter: () => (import.meta.env.VITE_RAG_ENABLED === '0' ? { name: 'Home' } : true)
   },
   {
     path: '/',
@@ -102,11 +116,32 @@ const router = createRouter({
   routes
 })
 
-router.beforeEach((to, from, next) => {
+let verifiedToken = ''
+router.beforeEach(async (to, from, next) => {
   if (to.meta.title) {
     document.title = to.meta.title
   }
   const token = localStorage.getItem('token')
+  if (token && token !== verifiedToken) {
+    try {
+      const result = await verifySession()
+      const user = JSON.parse(localStorage.getItem('user') || '{}')
+      localStorage.setItem('user', JSON.stringify({ ...user, ...result.data }))
+      verifiedToken = token
+    } catch (error) {
+      verifiedToken = ''
+      if (error.response?.status === 401) {
+        localStorage.removeItem('token'); localStorage.removeItem('user')
+        if (!publicRoutes.includes(to.name)) return next({ name: 'Login', query: { redirect: to.fullPath } })
+      } else if (!publicRoutes.includes(to.name)) {
+        return next({ name: 'Login', query: { service: 'unavailable', redirect: to.fullPath } })
+      }
+      return next()
+    }
+  }
+  if (token && to.name === 'RagDocuments') {
+    try { if (JSON.parse(localStorage.getItem('user') || '{}').user_type === 'guest') return next({ name: 'Home' }) } catch {}
+  }
   if (!publicRoutes.includes(to.name)) {
     if (!token) {
       return next({ name: 'Login', query: { redirect: to.fullPath } })

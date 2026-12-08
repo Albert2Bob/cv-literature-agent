@@ -50,3 +50,18 @@ def session_is_active(jti: str, user_id: int) -> bool:
 def revoke_session(jti: str) -> bool:
     """删除会话，使对应 JWT 即刻失效。"""
     return bool(get_redis().delete(session_key(jti)))
+
+
+def consume_guest_request(user_id: int, ttl_seconds: int, limit: int) -> bool:
+    """原子计数，首次设置 TTL；Redis 故障时调用方拒绝请求。"""
+    key = f"{current_app.config.get('REDIS_TOKEN_PREFIX', 'lsb:auth:token:')}guest-requests:{user_id}"
+    script = "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; return n"
+    return int(get_redis().eval(script, 1, key, max(1, ttl_seconds))) <= limit
+
+
+def allow_guest_creation(address: str, limit: int) -> bool:
+    import hashlib
+    identity = hashlib.sha256(address.encode('utf-8')).hexdigest()
+    key = f"{current_app.config.get('REDIS_TOKEN_PREFIX', 'lsb:auth:token:')}guest-create:{identity}"
+    script = "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],3600) end; return n"
+    return int(get_redis().eval(script, 1, key)) <= limit
