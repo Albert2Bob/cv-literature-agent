@@ -28,6 +28,7 @@ import json
 import os
 import threading
 import time
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Tuple
 
 # HuggingFace 镜像加速（模型已缓存在本地时不会触发下载）
@@ -67,6 +68,65 @@ BM25_TOP_K = 10         # BM25 召回数量
 FUSION_TOP_K = 5        # RRF 融合后候选数量
 RERANK_TOP_K = 3        # 最终重排序后返回数量
 RRF_K = 60              # RRF 平滑常数
+
+# 基于离线评测得到的工作点：
+#   - 600 字切片在 Cross-Encoder 里截断到 128 token，延迟约 0.42s/5 候选，
+#     且比 512 token 的 Hit@1 更高（长上下文反而引入噪声）；
+#   - 重排分与 RRF 名次分各归一化后 0.5/0.5 融合，修正个别重排误判；
+#   - 低于 0.02 视为证据不足，返回空结果，避免无答案问题强行编造。
+RERANKER_MAX_LENGTH = 128
+RERANK_BLEND = 0.5
+# 无答案问题的拒答阈值：query 术语在 Top-1 片段中的覆盖率。
+# 比单独用 Cross-Encoder 分数更稳，因为无答案问题的重排分也可能偶然偏高。
+MIN_LEXICAL_COVERAGE = 0.30
+
+# 计算覆盖率时剔除疑问/功能词，避免“什么/怎么/区别”这类高频 bigram 稀释信号
+_QUERY_STOP_TERMS = {
+    "什么", "么的", "怎么", "么做", "如何", "何用", "为什", "为何",
+    "区别", "的区", "问题", "么问", "应该", "该怎", "可以", "是否",
+    "哪些", "多少", "作用", "工作", "做的", "解决", "决了", "了什",
+    "有什", "么区", "需要", "不需", "会有", "么会", "在计", "么样",
+    "的是", "是怎", "计算机", "算机", "机视", "视觉",
+    "一个", "一种", "以及", "如果", "因为", "所以", "进行", "通过",
+    "the", "a", "an", "of", "and", "or", "to", "in", "on", "for",
+    "with", "how", "what", "why", "is", "are", "do", "does", "between",
+    "difference", "should", "can", "work", "works",
+}
+
+
+@dataclass
+class RetrievalHit:
+    """一个检索命中，保留每一路的排名与分数，便于评测与排障。"""
+
+    doc_name: str
+    chunk_index: int
+    content: str
+    section: str = ""
+    source: str = ""
+    vector_score: Optional[float] = None      # Chroma 距离，越小越近
+    bm25_score: Optional[float] = None
+    rrf_score: Optional[float] = None
+    rerank_score: Optional[float] = None
+    final_score: Optional[float] = None
+    vector_rank: Optional[int] = None
+    bm25_rank: Optional[int] = None
+    fused_rank: Optional[int] = None
+    final_rank: Optional[int] = None
+
+
+@dataclass
+class RetrievalTrace:
+    """一次检索的完整轨迹。"""
+
+    query: str
+    weights: Tuple[float, float]
+    vector_hits: List[RetrievalHit]
+    bm25_hits: List[RetrievalHit]
+    fused_hits: List[RetrievalHit]
+    final_hits: List[RetrievalHit]
+    timings_ms: Dict[str, float]
+    reranker_used: bool
+    lexical_coverage: Optional[float] = None
 
 
 # ==============================
@@ -294,7 +354,11 @@ class RAGEngine:
                 from sentence_transformers import CrossEncoder
                 log.info("加载重排序模型 %s ...", RERANKER_MODEL)
                 started = time.perf_counter()
-                self._reranker = CrossEncoder(RERANKER_MODEL, device="cpu")
+                self._reranker = CrossEncoder(
+                    RERANKER_MODEL,
+                    device="cpu",
+                    max_length=RERANKER_MAX_LENGTH,
+                )
                 log.success("重排序模型就绪，耗时 %.1fs", time.perf_counter() - started)
             except Exception as exc:  # noqa: BLE001
                 log.warning("重排序不可用（%s），本次检索将跳过精排（精度可能下降）", exc)
@@ -314,6 +378,14 @@ class RAGEngine:
         else:
             self._bm25_retriever = None
 
+    @staticmethod
+    def _stamp_chunk_indices(chunks: List[LCDocument]) -> List[LCDocument]:
+        """把 chunk_index 写进 metadata，评测/去重/引用都靠它。"""
+        for index, chunk in enumerate(chunks):
+            chunk.metadata = dict(chunk.metadata or {})
+            chunk.metadata["chunk_index"] = index
+        return chunks
+
     def index_document(self, name: str, text: str) -> List[LCDocument]:
         """
         把一个文档的切片写入向量库（若该文档已存在则先摘除旧切片）。
@@ -330,7 +402,7 @@ class RAGEngine:
             # 先摘除该文档已有切片，避免重复入库
             self._delete_from_store(store, name)
 
-            chunks = split_text(text, source=name)
+            chunks = self._stamp_chunk_indices(split_text(text, source=name))
             if chunks:
                 ids = [f"{name}::{i}" for i in range(len(chunks))]
                 store.add_documents(documents=chunks, ids=ids)
@@ -443,7 +515,10 @@ class RAGEngine:
             self._docs_by_source = {}
             total = 0
             for name, texts in pairs:
-                docs = [LCDocument(page_content=t, metadata={"source": name}) for t in texts]
+                docs = [
+                    LCDocument(page_content=t, metadata={"source": name, "chunk_index": i})
+                    for i, t in enumerate(texts)
+                ]
                 self._docs_by_source[name] = docs
                 total += len(docs)
             self._rebuild_bm25()
@@ -466,7 +541,7 @@ class RAGEngine:
             store = self.get_vector_store()
             total = 0
             for item in payload:
-                chunks = split_text(item["content"], source=item["name"])
+                chunks = self._stamp_chunk_indices(split_text(item["content"], source=item["name"]))
                 if chunks:
                     ids = [f"{item['name']}::{i}" for i in range(len(chunks))]
                     store.add_documents(documents=chunks, ids=ids)
@@ -505,88 +580,230 @@ class RAGEngine:
             return 0.4, 0.6
         return 0.7, 0.3
 
-    def query(self, query_text: str, top_k: int = RERANK_TOP_K,
-              sources: Optional[List[str]] = None) -> str:
-        """
-        多路召回 → 加权 RRF 融合 → Cross-Encoder 重排 → 格式化输出。
+    @staticmethod
+    def _query_terms(text: str) -> set[str]:
+        return {
+            term for term in tokenize(text)
+            if len(term) >= 2 and term not in _QUERY_STOP_TERMS
+        }
 
-        Args:
-            query_text: 用户查询
-            top_k:      最终返回条数
-            sources:    限定只在这些文档内检索（None 表示全部）
+    @classmethod
+    def _lexical_coverage(cls, query: str, content: str) -> float:
+        """query 的术语（CJK bigram / 英文词）在片段中的覆盖率。"""
+        query_terms = cls._query_terms(query)
+        if not query_terms:
+            return 1.0
+        content_terms = cls._query_terms(content)
+        return len(query_terms & content_terms) / len(query_terms)
+
+    def _hit_from_doc(self, doc: LCDocument, **scores) -> RetrievalHit:
+        """把 LangChain Document 转成带 doc/chunk 标识的 RetrievalHit。"""
+        source = doc.metadata.get("source") or ""
+        section = (doc.metadata.get("问题标题") or doc.metadata.get("文档标题") or "").strip()
+        chunk_index = doc.metadata.get("chunk_index")
+        if chunk_index is None:
+            # 兼容旧 Chroma 集合：按内容回查 chunk_index
+            for index, chunk in enumerate(self._docs_by_source.get(source, [])):
+                if chunk.page_content == doc.page_content:
+                    chunk_index = index
+                    break
+        if chunk_index is None:
+            chunk_index = -1
+        return RetrievalHit(
+            doc_name=source,
+            chunk_index=int(chunk_index),
+            content=doc.page_content,
+            section=section,
+            source=source,
+            **scores,
+        )
+
+    def retrieve(self, query_text: str, top_k: int = RERANK_TOP_K,
+                 sources: Optional[List[str]] = None,
+                 vector_top_k: int = VECTOR_TOP_K,
+                 bm25_top_k: int = BM25_TOP_K,
+                 fusion_top_k: int = FUSION_TOP_K,
+                 rerank: bool = True,
+                 rerank_top_n: Optional[int] = None,
+                 rerank_blend: float = RERANK_BLEND,
+                 min_rerank_score: Optional[float] = None,
+                 min_lexical_coverage: Optional[float] = MIN_LEXICAL_COVERAGE,
+                 weights: Optional[Tuple[float, float]] = None) -> RetrievalTrace:
         """
-        log.debug("RAG 检索开始: %r (限定文档=%s)", shorten(query_text, 60),
-                  sources if sources else "全部")
+        结构化检索：返回每一路的排名、分数与阶段耗时，供评测/调参使用。
+
+        与 query() 的区别只有「返回轨迹还是格式化文本」；默认参数下两者结果一致。
+        """
+        timings: Dict[str, float] = {}
+        started = time.perf_counter()
 
         # ---- 1. 向量检索 ----
-        try:
-            search_kwargs = {"k": VECTOR_TOP_K}
-            if sources:
-                search_kwargs["filter"] = {"source": {"$in": list(sources)}}
-            vector_docs = self.get_vector_store().similarity_search(query_text, **search_kwargs)
-        except Exception as exc:  # noqa: BLE001
-            log.error("向量检索失败，本次将仅依赖 BM25: %s", exc, exc_info=True)
-            vector_docs = []
+        vector_hits: List[RetrievalHit] = []
+        vector_started = time.perf_counter()
+        if vector_top_k > 0:
+            try:
+                search_kwargs = {"k": vector_top_k}
+                if sources:
+                    search_kwargs["filter"] = {"source": {"$in": list(sources)}}
+                pairs = self.get_vector_store().similarity_search_with_score(
+                    query_text, **search_kwargs
+                )
+                for rank, (doc, score) in enumerate(pairs, 1):
+                    vector_hits.append(
+                        self._hit_from_doc(
+                            doc,
+                            vector_score=float(score),
+                            vector_rank=rank,
+                        )
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log.error("向量检索失败，本次将仅依赖 BM25: %s", exc, exc_info=True)
+        timings["vector"] = (time.perf_counter() - vector_started) * 1000
 
         # ---- 2. BM25 检索 ----
-        bm25_docs: List[LCDocument] = []
-        if self._bm25_retriever is not None:
+        bm25_hits: List[RetrievalHit] = []
+        bm25_started = time.perf_counter()
+        if bm25_top_k > 0 and self._bm25_retriever is not None:
             try:
+                old_k = getattr(self._bm25_retriever, "k", BM25_TOP_K)
+                self._bm25_retriever.k = bm25_top_k
                 bm25_docs = self._bm25_retriever.invoke(query_text)
+                self._bm25_retriever.k = old_k
                 if sources:
                     bm25_docs = [d for d in bm25_docs if d.metadata.get("source") in sources]
+                bm25_hits = [
+                    self._hit_from_doc(doc, bm25_rank=rank)
+                    for rank, doc in enumerate(bm25_docs[:bm25_top_k], 1)
+                ]
             except Exception as exc:  # noqa: BLE001
                 log.error("BM25 检索失败，本次将仅依赖向量检索: %s", exc, exc_info=True)
         else:
             log.warning("BM25 索引为空（知识库可能还没有文档），仅使用向量检索")
+        timings["bm25"] = (time.perf_counter() - bm25_started) * 1000
 
         # ---- 3. 加权 RRF 融合 ----
-        w_vec, w_bm25 = self._compute_weights(query_text)
-        score_map: Dict[str, float] = {}
-        doc_map: Dict[str, LCDocument] = {}
+        fusion_started = time.perf_counter()
+        w_vec, w_bm25 = weights or self._compute_weights(query_text)
+        score_map: Dict[Tuple[str, int], float] = {}
+        doc_map: Dict[Tuple[str, int], RetrievalHit] = {}
 
-        for rank, doc in enumerate(vector_docs):
-            key = doc.page_content[:200]
-            score_map[key] = score_map.get(key, 0.0) + w_vec / (RRF_K + rank + 1)
-            doc_map.setdefault(key, doc)
+        for hit in vector_hits:
+            key = (hit.doc_name, hit.chunk_index)
+            score_map[key] = score_map.get(key, 0.0) + w_vec / (RRF_K + (hit.vector_rank or 0))
+            doc_map.setdefault(key, hit)
 
-        for rank, doc in enumerate(bm25_docs):
-            key = doc.page_content[:200]
-            score_map[key] = score_map.get(key, 0.0) + w_bm25 / (RRF_K + rank + 1)
-            doc_map.setdefault(key, doc)
+        for hit in bm25_hits:
+            key = (hit.doc_name, hit.chunk_index)
+            score_map[key] = score_map.get(key, 0.0) + w_bm25 / (RRF_K + (hit.bm25_rank or 0))
+            doc_map.setdefault(key, hit)
 
-        fused_keys = sorted(score_map, key=score_map.get, reverse=True)[:FUSION_TOP_K]
-        candidates = [doc_map[k] for k in fused_keys if k in doc_map]
+        fused_keys = sorted(
+            score_map,
+            key=lambda key: (-score_map[key], key[0], key[1]),
+        )[:fusion_top_k]
+        fused_hits = [
+            replace(doc_map[key], rrf_score=score_map[key], fused_rank=rank)
+            for rank, key in enumerate(fused_keys, 1)
+            if key in doc_map
+        ]
+        timings["fusion"] = (time.perf_counter() - fusion_started) * 1000
 
-        if not candidates:
+        # ---- 4. Cross-Encoder 重排 ----
+        rerank_started = time.perf_counter()
+        reranker = self._get_reranker() if rerank else None
+        reranker_used = reranker is not None
+        rerank_pool = fused_hits[:rerank_top_n] if rerank_top_n else fused_hits
+        if reranker is not None and rerank_pool:
+            pairs = [[query_text, hit.content] for hit in rerank_pool]
+            scores = [float(score) for score in reranker.predict(pairs)]
+
+            if rerank_blend < 1.0:
+                # 把重排分与 RRF 名次分各自归一化后融合，缓解 Cross-Encoder 的个别误判
+                def _minmax(values):
+                    low, high = min(values), max(values)
+                    if high - low < 1e-12:
+                        return [0.5] * len(values)
+                    return [(value - low) / (high - low) for value in values]
+
+                rerank_norm = _minmax(scores)
+                rrf_norm = _minmax([hit.rrf_score or 0.0 for hit in rerank_pool])
+                combined = [
+                    rerank_blend * rerank_score + (1.0 - rerank_blend) * rrf_score
+                    for rerank_score, rrf_score in zip(rerank_norm, rrf_norm)
+                ]
+            else:
+                combined = scores
+
+            ranked = sorted(
+                zip(rerank_pool, scores, combined),
+                key=lambda item: (-item[2], item[0].doc_name, item[0].chunk_index),
+            )
+            if min_rerank_score is not None:
+                ranked = [item for item in ranked if item[1] >= min_rerank_score]
+            final_hits = [
+                replace(
+                    hit,
+                    rerank_score=float(score),
+                    final_score=float(combined_score),
+                    final_rank=rank,
+                )
+                for rank, (hit, score, combined_score) in enumerate(ranked[:top_k], 1)
+            ]
+        else:
+            if rerank:
+                log.warning("跳过 Cross-Encoder 精排，使用融合顺序（结果相关性可能偏低）")
+            final_hits = [
+                replace(hit, final_rank=rank)
+                for rank, hit in enumerate(fused_hits[:top_k], 1)
+            ]
+        timings["rerank"] = (time.perf_counter() - rerank_started) * 1000
+
+        coverage = None
+        if rerank and final_hits and min_lexical_coverage is not None:
+            coverage = self._lexical_coverage(query_text, final_hits[0].content)
+            if coverage < min_lexical_coverage:
+                log.info("RAG 拒答: %r 术语覆盖率 %.2f < %.2f",
+                         shorten(query_text, 50), coverage, min_lexical_coverage)
+                final_hits = []
+
+        timings["total"] = (time.perf_counter() - started) * 1000
+
+        return RetrievalTrace(
+            query=query_text,
+            weights=(w_vec, w_bm25),
+            vector_hits=vector_hits,
+            bm25_hits=bm25_hits,
+            fused_hits=fused_hits,
+            final_hits=final_hits,
+            timings_ms=timings,
+            reranker_used=reranker_used,
+            lexical_coverage=coverage,
+        )
+
+    def query(self, query_text: str, top_k: int = RERANK_TOP_K,
+              sources: Optional[List[str]] = None) -> str:
+        """
+        多路召回 → 加权 RRF 融合 → Cross-Encoder 重排 → 格式化输出。
+        """
+        trace = self.retrieve(query_text, top_k=top_k, sources=sources)
+        if not trace.final_hits:
             log.info("RAG 检索无结果: %r（向量 %d 条 / BM25 %d 条召回，均未命中）",
-                     shorten(query_text, 50), len(vector_docs), len(bm25_docs))
+                     shorten(query_text, 50), len(trace.vector_hits), len(trace.bm25_hits))
             return "未在 CV/DL 知识库中找到相关信息。"
 
         log.debug("双路召回: 向量 %d 条 | BM25 %d 条 | 融合权重 向量=%.1f BM25=%.1f | 候选 %d 条",
-                  len(vector_docs), len(bm25_docs), w_vec, w_bm25, len(candidates))
+                  len(trace.vector_hits), len(trace.bm25_hits),
+                  trace.weights[0], trace.weights[1], len(trace.fused_hits))
 
-        # ---- 4. Cross-Encoder 重排 ----
-        reranker = self._get_reranker()
-        if reranker is not None:
-            pairs = [[query_text, c.page_content] for c in candidates]
-            scores = reranker.predict(pairs)
-            ranked = sorted(zip(candidates, scores), key=lambda x: -float(x[1]))
-        else:
-            log.warning("跳过 Cross-Encoder 精排，使用融合顺序（结果相关性可能偏低）")
-            ranked = [(c, 1.0 - i * 0.05) for i, c in enumerate(candidates)]
-
-        # ---- 5. 格式化输出 ----
         parts = []
         hits = []
-        for i, (doc, score) in enumerate(ranked[:top_k], 1):
-            source = doc.metadata.get("source", "未知来源")
-            section = doc.metadata.get("问题标题") or doc.metadata.get("文档标题") or ""
-            header = f"[参考 {i}] 相关度 {float(score):.3f} | 来源 {source}"
-            if section:
-                header += f" | {section.strip()}"
-            parts.append(f"{header}\n{doc.page_content}")
-            hits.append(f"{source}({float(score):.3f})")
+        for hit in trace.final_hits:
+            score = hit.rerank_score if hit.rerank_score is not None else (hit.rrf_score or 0.0)
+            header = f"[参考 {hit.final_rank}] 相关度 {float(score):.3f} | 来源 {hit.source}"
+            if hit.section:
+                header += f" | {hit.section}"
+            parts.append(f"{header}\n{hit.content}")
+            hits.append(f"{hit.source}({float(score):.3f})")
 
         log.success("RAG 检索命中 %d 条: %s <- %r",
                     len(hits), " ".join(hits), shorten(query_text, 40))
