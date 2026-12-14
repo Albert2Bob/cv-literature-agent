@@ -15,6 +15,7 @@
     types.py     基础数据类型：ChatMessage / ToolCall / ActionOutput / Timing …
     memory.py    记忆与步骤模型：TaskStep / ActionStep / PlanningStep / AgentMemory
     tools.py     统一工具协议：Tool / @tool / ToolCollection / validate_tool_arguments
+    managed.py   子 Agent 委派：ManagedAgentTool / DelegationBudget / DelegationLimits
     models.py    模型层：Model 抽象 + OpenAIServerModel（DeepSeek 兼容）
     executor.py  受限 Python 执行器（CodeAgent 的动作引擎）
     prompts.py   提示词模板（中文科研版，结构沿用 smolagents）
@@ -46,6 +47,7 @@ from app.agent.memory import (
     SystemPromptStep,
     TaskStep,
 )
+from app.agent.managed import DelegationBudget, DelegationLimits, ManagedAgentTool
 from app.agent.models import Model, OpenAIServerModel, ScriptedModel
 from app.agent.runtime import (
     ENGINE_CATALOG,
@@ -61,6 +63,7 @@ from app.agent.types import (
     ActionOutput,
     ChatMessage,
     ModelOutput,
+    SubAgentEvent,
     Timing,
     TokenUsage,
     ToolCall,
@@ -75,11 +78,13 @@ __all__ = [
     # 记忆 / 类型
     "ActionStep", "AgentMemory", "FinalAnswerStep", "PlanningStep",
     "SystemPromptStep", "TaskStep",
-    "ActionOutput", "ChatMessage", "ModelOutput", "Timing", "TokenUsage",
-    "ToolCall", "ToolOutput",
+    "ActionOutput", "ChatMessage", "ModelOutput", "SubAgentEvent",
+    "Timing", "TokenUsage", "ToolCall", "ToolOutput",
     # 工具 / 模型
     "Tool", "ToolCollection", "FinalAnswerTool", "tool", "validate_tool_arguments",
     "Model", "OpenAIServerModel", "ScriptedModel",
+    # 子 Agent 委派
+    "ManagedAgentTool", "DelegationBudget", "DelegationLimits",
     # 异常
     "AgentError", "AgentExecutionError", "AgentGenerationError", "AgentMaxStepsError",
     "AgentParsingError", "AgentToolCallError", "AgentToolExecutionError",

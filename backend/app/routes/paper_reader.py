@@ -18,6 +18,7 @@ from app.llm import llm
 from app.llm.chain import DEFAULT_SYSTEM_PROMPT, make_chain, stream_chain
 from app.logging_conf import get_logger, shorten
 from app.utils.sse import sse_response
+from app.auth import login_required, authorize_chat
 
 log = get_logger("routes.paper_reader")
 
@@ -47,6 +48,7 @@ def _chat_response(message, session_id="", stored_message=None, source="文本")
 
 
 @paper_bp.route("/api/ai/paper_reader/chat/sse")
+@login_required
 def chat():
     message = (request.args.get("message") or "").strip()
     session_id = request.args.get("session_id", "")
@@ -55,10 +57,15 @@ def chat():
         log.warning("论文精读请求缺少 message 参数，已拒绝")
         return {"error": "message is required"}, 400
 
+    denied = authorize_chat(session_id)
+    if denied is not None:
+        return denied
+
     return _chat_response(message, session_id, source="文本")
 
 
 @paper_bp.route("/api/ai/paper_reader/pdf/sse", methods=["POST"])
+@login_required
 def chat_with_pdf():
     """接收 PDF，在服务端提取全文并进入现有论文精读流。"""
     uploaded = request.files.get("file")
@@ -73,14 +80,19 @@ def chat_with_pdf():
     if not message:
         return {"error": "message is required"}, 400
 
+    denied = authorize_chat(session_id)
+    if denied is not None:
+        return denied
+
     raw = uploaded.read(MAX_PDF_BYTES + 1)
     if len(raw) > MAX_PDF_BYTES:
         return {"error": "PDF 文件不能超过 30 MB"}, 413
 
     try:
-        from app.rag_manager import RAGError, extract_text_from_pdf
+        # 用轻量解析模块（只依赖 pypdf），避免 import rag_manager 连带加载 torch。
+        from app.utils.pdf_text import PDFExtractError, extract_text_from_pdf
         paper_text = (extract_text_from_pdf(raw) or "").strip()
-    except RAGError as exc:
+    except PDFExtractError as exc:
         log.warning("论文 PDF 解析失败: file=%s -> %s", filename, exc.message)
         return {"error": exc.message}, exc.status_code
 

@@ -8,7 +8,7 @@
       class="engine-chip"
       :class="[engine.accent, { active: engine.key === current }]"
       :aria-pressed="engine.key === current"
-      :title="`切换到 ${engine.name}（每个引擎的会话历史互相独立）`"
+      :title="`切换到 ${engine.name} 的会话列表`"
       @click="select(engine)"
     >
       <svg class="chip-icon" viewBox="0 0 24 24" aria-hidden="true">

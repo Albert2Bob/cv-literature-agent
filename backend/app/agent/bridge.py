@@ -27,8 +27,41 @@ from app.logging_conf import get_logger, shorten
 
 log = get_logger("agent.bridge")
 
-# 与 LangChain 工具描述对齐的截断长度
+# 与 LangChain 工具描述对齐的截断长度（硬上限，兜底用）
 MAX_TOOL_RESULT_CHARS = 12000
+
+# 按工具声明观测预算（写回 Agent 记忆时的字符上限）。
+# 检索类工具返回的是「多条论文 + 摘要」，是上下文预算的主要消耗者；
+# 计算/时间类工具天然很短，给个小上限即可（防止模型把整段文档当参数塞回来）。
+# 未列出的工具用 Agent 默认上限（Config.AGENT_OBS_MAX_CHARS）。
+TOOL_OBSERVATION_CHARS: dict[str, int] = {
+    "search_arxiv": 6000,
+    "search_semantic_scholar": 6000,
+    "cv_rag_search": 6000,
+    "read_skill": 6000,
+    "gpu_status": 4000,
+    "calc": 2000,
+    "get_time": 500,
+    "list_skills": 2000,
+}
+
+# 明确声明「只读、无共享可变状态、可与同轮其它工具并行」的工具。
+# 新增工具默认不并行：确认安全后再把名字加到这里（或给项目内的 Tool 设 parallel_safe=True）。
+#
+# 注意：两个 MCP 检索工具是**只读**的，但当前 MCP 适配层是「每次调用新建事件循环」
+# （mcp_tools.py:260），并行会放大跨 loop 共享 session 的隐患。等常驻事件循环
+# 落地后，这里的并行才是完全无风险的。
+PARALLEL_SAFE_TOOL_NAMES = {
+    "get_time",
+    "calc",
+    "gpu_status",
+    "cv_rag_search",
+    # 只读网络检索
+    "search_arxiv",
+    "search_semantic_scholar",
+    "list_skills",
+    "read_skill",
+}
 
 
 # ==============================================================
@@ -159,12 +192,14 @@ def _call_langchain_tool(lc_tool: Any, arguments: dict[str, Any]) -> Any:
     return text
 
 
-def from_langchain_tool(lc_tool: Any) -> Tool:
+def from_langchain_tool(lc_tool: Any, parallel_safe: bool = False) -> Tool:
     """
     把一个 LangChain 工具投影成本项目的 Tool。
 
     函数体不重写，只是换一层「协议适配」：名称、描述、参数 schema 全部沿用，
     调用时转交给 `lc_tool.invoke(...)`。
+
+    `parallel_safe=True` 表示该工具只读、无共享可变状态，允许与同轮其它工具并行。
     """
     name = getattr(lc_tool, "name", "")
     if not is_valid_name(name):
@@ -179,6 +214,7 @@ def from_langchain_tool(lc_tool: Any) -> Tool:
         description = "_pending_tool"
         output_type = "string"
         inputs: dict = {}
+        parallel_safe = False
 
         # forward 是 **kwargs 形式，无法与 inputs 一一对应，跳过签名校验
         skip_forward_signature_validation = True
@@ -202,20 +238,31 @@ def from_langchain_tool(lc_tool: Any) -> Tool:
     LangChainToolWrapper.name = name
     LangChainToolWrapper.description = description
     LangChainToolWrapper.inputs = inputs
+    LangChainToolWrapper.parallel_safe = bool(parallel_safe)
+    LangChainToolWrapper.max_observation_chars = TOOL_OBSERVATION_CHARS.get(name)
     LangChainToolWrapper.__name__ = f"LangChainTool_{name}"
     # 用真实 schema 再自检一次（参数形状、名字合法性）
     LangChainToolWrapper._validate_class_definition()
 
-    log.debug("LangChain 工具已投影: %s 参数=%s", name, list(inputs))
+    log.debug("LangChain 工具已投影: %s 参数=%s 可并行=%s",
+              name, list(inputs), "是" if parallel_safe else "否")
     return LangChainToolWrapper()
 
 
 def from_langchain_tools(lc_tools: list[Any]) -> list[Tool]:
-    """批量投影，单个工具出错不影响其它工具（降级运行）。"""
+    """
+    批量投影，单个工具出错不影响其它工具（降级运行）。
+
+    `parallel_safe` 由 `PARALLEL_SAFE_TOOL_NAMES` 白名单决定：
+    只有明确只读的工具允许与同一轮其它工具并行，其余一律串行。
+    """
     projected: list[Tool] = []
     for lc_tool in lc_tools:
         try:
-            projected.append(from_langchain_tool(lc_tool))
+            name = getattr(lc_tool, "name", "")
+            projected.append(from_langchain_tool(
+                lc_tool, parallel_safe=name in PARALLEL_SAFE_TOOL_NAMES
+            ))
         except Exception as exc:  # noqa: BLE001
             log.warning("工具 %s 投影失败，已跳过: %s",
                         getattr(lc_tool, "name", "?"), shorten(str(exc), 120))
@@ -278,12 +325,14 @@ def build_langchain_tools() -> list[Any]:
     tools += [get_time, calc, gpu_status]
 
     # ---- RAG ----
-    try:
-        from app.llm.rag import RAG_TOOLS
+    # RAG_ENABLED=0 时不 import app.llm.rag（会连带加载 torch），直接跳过。
+    if Config.RAG_ENABLED:
+        try:
+            from app.llm.rag import RAG_TOOLS
 
-        tools += list(RAG_TOOLS)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("RAG 工具未启用（知识库不可用）: %s", shorten(str(exc), 160))
+            tools += list(RAG_TOOLS)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("RAG 工具未启用（知识库不可用）: %s", shorten(str(exc), 160))
 
     # ---- MCP ----
     try:

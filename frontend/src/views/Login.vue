@@ -1,4 +1,4 @@
-﻿<template>
+<template>
   <div class="auth-container">
     <div class="auth-card">
       <div class="auth-header">
@@ -38,12 +38,17 @@
           </div>
         </div>
 
-        <p v-if="errorMsg" class="error-msg">{{ errorMsg }}</p>
+        <p v-if="errorMsg" class="error-msg" role="alert">{{ errorMsg }}</p>
+        <p v-else-if="route.query.service" class="error-msg" role="alert">登录服务暂时不可用，请检查后端和 Redis 后重试。</p>
 
         <button type="submit" class="auth-btn" :disabled="loading">
           <span v-if="loading" class="btn-loading">登录中...</span>
           <span v-else>登 录</span>
         </button>
+
+        <div class="auth-divider">或</div>
+        <button type="button" class="secondary-button guest-login" :disabled="loading" @click="handleGuest">{{ guestLoading ? '正在进入…' : '访客体验，一键进入' }}</button>
+        <p class="guest-hint">无需注册，可体验科研问答与论文精读。访客对话临时保留，登录后不会自动转移。</p>
 
         <p class="auth-switch">
           还没有账号？
@@ -63,7 +68,7 @@
 <script setup>
 import { ref, reactive } from "vue"
 import { useRouter, useRoute } from "vue-router"
-import { login } from "../api/index.js"
+import { login, guestLogin } from "../api/index.js"
 
 const router = useRouter()
 const route = useRoute()
@@ -74,6 +79,14 @@ const form = reactive({
 })
 const errorMsg = ref("")
 const loading = ref(false)
+const guestLoading = ref(false)
+
+async function handleGuest() {
+  errorMsg.value = ''; loading.value = true; guestLoading.value = true
+  try { const res = await guestLogin(); localStorage.setItem('token', res.data.token); localStorage.setItem('user', JSON.stringify(res.data)); await router.push('/') }
+  catch (e) { errorMsg.value = e.message || '访客登录失败，请稍后重试' }
+  finally { loading.value = false; guestLoading.value = false }
+}
 
 async function handleLogin() {
   errorMsg.value = ""
@@ -95,316 +108,9 @@ async function handleLogin() {
     const redirect = route.query.redirect || "/"
     router.push(redirect)
   } catch (e) {
-    errorMsg.value = e.response?.data?.msg || "网络错误，请稍后重试"
+    errorMsg.value = e.message || "网络错误，请稍后重试"
   } finally {
     loading.value = false
   }
 }
 </script>
-
-<style scoped>
-.auth-container {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 100vh;
-  background-color: #0a0a12;
-  background-image:
-    linear-gradient(0deg, rgba(8, 17, 34, 0.9), rgba(5, 8, 20, 0.9)),
-    url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect x="0" y="0" width="100" height="1" fill="%23111133" opacity="0.3"/><rect x="0" y="0" width="1" height="100" fill="%23111133" opacity="0.3"/></svg>');
-  background-size: auto, 40px 40px;
-  position: relative;
-  overflow: hidden;
-  padding: 20px;
-}
-
-.auth-card {
-  width: 100%;
-  max-width: 420px;
-  background: rgba(17, 23, 41, 0.8);
-  backdrop-filter: blur(12px);
-  border-radius: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: 0 8px 32px rgba(0, 240, 255, 0.15);
-  padding: 40px 36px;
-  position: relative;
-  z-index: 2;
-}
-
-.auth-header {
-  text-align: center;
-  margin-bottom: 32px;
-}
-
-.logo-area {
-  margin-bottom: 16px;
-}
-
-.logo-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 56px;
-  height: 56px;
-  border-radius: 14px;
-  background: linear-gradient(135deg, #00f0ff, #0088ff);
-  color: #fff;
-  font-family: "Orbitron", sans-serif;
-  font-size: 1.1rem;
-  font-weight: 700;
-  letter-spacing: 1px;
-  box-shadow: 0 0 20px rgba(0, 240, 255, 0.4);
-}
-
-.auth-title {
-  color: #edf7ff;
-  font-size: 1.8rem;
-  font-weight: 700;
-  margin-bottom: 8px;
-  text-shadow: 0 0 10px rgba(0, 240, 255, 0.3);
-}
-
-.auth-desc {
-  color: rgba(255, 255, 255, 0.5);
-  font-size: 0.95rem;
-}
-
-.auth-form {
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-}
-
-.input-group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.input-label {
-  color: rgba(255, 255, 255, 0.7);
-  font-size: 0.9rem;
-  font-weight: 500;
-}
-
-.input-wrapper {
-  display: flex;
-  align-items: center;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 10px;
-  padding: 0 14px;
-  transition: border-color 0.3s, box-shadow 0.3s;
-}
-
-.input-wrapper:focus-within {
-  border-color: #00f0ff;
-  box-shadow: 0 0 10px rgba(0, 240, 255, 0.15);
-}
-
-.input-icon {
-  font-size: 1.1rem;
-  margin-right: 10px;
-  opacity: 0.6;
-}
-
-.auth-input {
-  flex: 1;
-  background: transparent;
-  border: none;
-  outline: none;
-  color: #edf7ff;
-  font-size: 1rem;
-  padding: 14px 0;
-}
-
-.auth-input::placeholder {
-  color: rgba(255, 255, 255, 0.3);
-}
-
-.error-msg {
-  color: #ff4757;
-  font-size: 0.9rem;
-  text-align: center;
-  padding: 8px;
-  background: rgba(255, 71, 87, 0.1);
-  border-radius: 8px;
-  border: 1px solid rgba(255, 71, 87, 0.2);
-}
-
-.auth-btn {
-  width: 100%;
-  padding: 14px;
-  border: none;
-  border-radius: 10px;
-  background: linear-gradient(90deg, #0088ff, #00b2ff);
-  color: #fff;
-  font-size: 1.1rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.3s;
-  letter-spacing: 4px;
-  border: 1px solid rgba(0, 240, 255, 0.2);
-}
-
-.auth-btn:hover:not(:disabled) {
-  box-shadow: 0 0 20px rgba(0, 178, 255, 0.5);
-  transform: translateY(-2px);
-}
-
-.auth-btn:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-.btn-loading {
-  letter-spacing: 2px;
-}
-
-.auth-switch {
-  text-align: center;
-  color: rgba(255, 255, 255, 0.5);
-  font-size: 0.9rem;
-}
-
-.switch-link {
-  color: #00f0ff;
-  text-decoration: none;
-  font-weight: 500;
-  transition: color 0.2s;
-}
-
-.switch-link:hover {
-  color: #00b2ff;
-  text-decoration: underline;
-}
-
-/* Cyber background circles */
-.cyber-bg {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  z-index: 1;
-}
-
-.cyber-circle {
-  position: absolute;
-  border-radius: 50%;
-  opacity: 0.12;
-}
-
-.c1 {
-  width: 400px;
-  height: 400px;
-  top: -150px;
-  right: -100px;
-  background: linear-gradient(135deg, #00f0ff, #9000ff);
-  animation: float 18s infinite alternate;
-}
-
-.c2 {
-  width: 350px;
-  height: 350px;
-  bottom: -120px;
-  left: -80px;
-  background: linear-gradient(135deg, #9000ff, #ff00d4);
-  animation: float 22s infinite alternate-reverse;
-}
-
-.c3 {
-  width: 200px;
-  height: 200px;
-  top: 40%;
-  left: 60%;
-  background: linear-gradient(135deg, #ff00d4, #00f0ff);
-  animation: float 14s infinite alternate;
-}
-
-@keyframes float {
-  0% { transform: translate(0, 0) rotate(0deg); }
-  100% { transform: translate(40px, 40px) rotate(8deg); }
-}
-
-@media (max-width: 480px) {
-  .auth-card {
-    padding: 30px 24px;
-  }
-  .auth-title {
-    font-size: 1.5rem;
-  }
-  .auth-input {
-    padding: 12px 0;
-    font-size: 0.95rem;
-  }
-  .auth-btn {
-    padding: 12px;
-    font-size: 1rem;
-  }
-}
-</style>
-
-<style scoped>
-.auth-container {
-  min-height: 100vh;
-  padding: 48px 20px;
-  background: radial-gradient(circle at 50% 0%, #e7f0ff 0, transparent 38rem), var(--canvas);
-}
-.auth-card {
-  max-width: 430px;
-  padding: 42px 38px 36px;
-  background: #fff;
-  border: 1px solid var(--line);
-  border-radius: 20px;
-  box-shadow: var(--shadow-md);
-  backdrop-filter: none;
-}
-.auth-header { margin-bottom: 30px; }
-.logo-area { margin-bottom: 24px; }
-.logo-icon {
-  width: 48px;
-  height: 48px;
-  color: #fff;
-  background: var(--ink);
-  border-radius: 12px;
-  box-shadow: none;
-  font-family: inherit;
-  font-size: 14px;
-  letter-spacing: -.02em;
-}
-.auth-title { margin: 0 0 8px; color: var(--ink); font-size: 28px; letter-spacing: -.03em; text-shadow: none; }
-.auth-desc { color: var(--muted); font-size: 14px; }
-.auth-form { gap: 18px; }
-.input-label { color: #34435c; font-size: 13px; font-weight: 650; }
-.input-wrapper {
-  min-height: 48px;
-  padding: 0 14px;
-  background: #fff;
-  border: 1px solid #d8e0eb;
-  border-radius: 10px;
-}
-.input-wrapper:focus-within { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(23,105,232,.1); }
-.input-icon { display: flex; margin-right: 10px; color: #8391a7; opacity: 1; }
-.input-icon svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.auth-input { color: var(--ink); font-size: 14px; padding: 13px 0; }
-.auth-input::placeholder { color: #a1acbc; }
-.error-msg { color: #b82d33; background: #fff2f2; border: 1px solid #ffd9da; }
-.auth-btn {
-  min-height: 48px;
-  padding: 12px;
-  background: var(--primary);
-  border: 0;
-  border-radius: 10px;
-  font-size: 15px;
-  letter-spacing: .12em;
-  box-shadow: none;
-}
-.auth-btn:hover:not(:disabled) { background: var(--primary-dark); box-shadow: none; transform: translateY(-1px); }
-.auth-switch { color: var(--muted); font-size: 13px; }
-.switch-link { color: var(--primary); font-weight: 650; }
-.switch-link:hover { color: var(--primary-dark); }
-.cyber-bg { display: none; }
-@media (max-width: 480px) { .auth-card { padding: 32px 24px 28px; } }
-</style>

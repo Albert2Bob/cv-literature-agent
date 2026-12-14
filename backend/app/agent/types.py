@@ -199,3 +199,21 @@ class ModelOutput:
     """
     text: str
     step_number: int | None = None
+
+
+@dataclass
+class SubAgentEvent:
+    """
+    子 Agent 事件（managed agents 专用）。
+
+    父 Agent 把「另一条 MultiStepAgent 的运行」当作一次工具调用。
+    为了不让子 Agent 的执行过程变成黑盒，`ManagedAgentTool` 会把子 Agent
+    产出的原始事件（ModelOutput / ToolOutput / PlanningStep …）包一层再交出去，
+    runtime 据此渲染成「[THINK] [literature_scout] …」这种带归属的 SSE 事件。
+
+    为什么包一层而不是直接透传：
+      - 父层要知道「这条事件是谁说的」，否则嵌套展示会混在一起；
+      - 以后要不要给子 Agent 单独开 SSE 前缀，只改 runtime 一处。
+    """
+    agent: str
+    event: Any

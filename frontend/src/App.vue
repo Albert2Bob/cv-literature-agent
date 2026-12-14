@@ -1,8 +1,14 @@
 <script setup>
+import { computed } from 'vue'
+import { useRoute } from 'vue-router'
+import AppShell from './components/AppShell.vue'
+const route = useRoute()
+const publicPage = computed(() => ['Login', 'Register'].includes(route.name))
 </script>
 
 <template>
-  <router-view />
+  <router-view v-if="publicPage" />
+  <AppShell v-else><router-view :key="route.fullPath" /></AppShell>
 </template>
 
 <style>

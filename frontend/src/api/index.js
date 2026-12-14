@@ -1,14 +1,34 @@
 import axios from 'axios'
 
 // API base URL based on environment
-const API_BASE_URL = process.env.NODE_ENV === 'production'
-  ? '/api'
-  : 'http://localhost:8124/api'
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/$/, '')
 
 const request = axios.create({
   baseURL: API_BASE_URL,
   timeout: 60000
 })
+
+function handleExpiredSession() {
+  localStorage.removeItem('token')
+  localStorage.removeItem('user')
+  if (!location.pathname.startsWith('/login')) location.assign('/login?redirect=' + encodeURIComponent(location.pathname + location.search))
+}
+
+request.interceptors.response.use(response => {
+  if (response.data?.code !== undefined && response.data.code !== 0) {
+    return Promise.reject(new Error(response.data.msg || response.data.error || '请求失败'))
+  }
+  return response
+}, error => {
+  if (error.response?.status === 401 && !/\/auth\/(login|register|guest|verify)$/.test(error.config?.url || '')) {
+    handleExpiredSession()
+  }
+  error.message = error.response?.data?.msg || error.response?.data?.error || (error.response ? `请求失败（${error.response.status}）` : '无法连接服务，请检查后端连接后重试')
+  return Promise.reject(error)
+})
+
+export const refreshRagDocument = name => request.post('/rag/documents/' + encodeURIComponent(name) + '/refresh', {}, { timeout: 180000 }).then(r => r.data)
+export const getRagStatus = () => request.get('/rag/status').then(r => r.data)
 
 // --- request interceptor: attach Bearer token -------------------
 request.interceptors.request.use(config => {
@@ -29,6 +49,9 @@ export const login = (username, password) => {
   return request.post('/auth/login', { username, password }).then(r => r.data)
 }
 
+export const guestLogin = () => request.post('/auth/guest').then(r => r.data)
+export const verifySession = () => request.get('/auth/verify').then(r => r.data)
+
 export const logout = () => {
   return request.post('/auth/logout').then(r => r.data)
 }
@@ -47,9 +70,11 @@ export const listSessions = (chatType) => {
   return request.get('/session/list', { params: { chat_type: chatType } }).then(r => r.data)
 }
 
-export const createSession = (chatType, title) => {
-  return request.post('/session/create', { chat_type: chatType, title }).then(r => r.data)
+export const createSession = (chatType, title, metadata = {}) => {
+  return request.post('/session/create', { chat_type: chatType, title, ...metadata }).then(r => r.data)
 }
+
+export const getSession = sessionId => request.get('/session/' + encodeURIComponent(sessionId)).then(r => r.data)
 
 export const renameSession = (sessionId, title) => {
   return request.put('/session/rename', { session_id: sessionId, title }).then(r => r.data)
@@ -73,6 +98,10 @@ export const listRagDocuments = () => {
   return request.get('/rag/documents').then(r => r.data)
 }
 
+export const listRagFormats = () => {
+  return request.get('/rag/formats').then(r => r.data)
+}
+
 export const getRagDocument = (name) => {
   return request.get('/rag/documents/' + encodeURIComponent(name)).then(r => r.data)
 }
@@ -85,10 +114,13 @@ export const createRagDocument = (document) => {
   return request.post('/rag/documents', document).then(r => r.data)
 }
 
-export const uploadRagDocument = (file) => {
+export const uploadRagDocument = (file, options = {}) => {
   const formData = new FormData()
   formData.append('file', file)
-  return request.post('/rag/documents/upload', formData).then(r => r.data)
+  if (options.title) formData.append('title', options.title)
+  return request.post('/rag/documents/upload', formData, {
+    timeout: options.timeout ?? 180000,
+  }).then(r => r.data)
 }
 
 export const deleteRagDocument = (name) => {
@@ -101,31 +133,16 @@ export const deleteRagDocument = (name) => {
 // eventSource.onmessage / eventSource.onerror right after the
 // EventSource has been created (the pattern used by the chat views).
 export const connectSSE = (url, params, onMessage, onError) => {
-  const queryString = Object.keys(params)
-    .map(key => encodeURIComponent(key) + '=' + encodeURIComponent(params[key]))
-    .join('&')
-
-  const fullUrl = API_BASE_URL + url + '?' + queryString
-
-  const eventSource = new EventSource(fullUrl)
-
-  eventSource.onmessage = event => {
-    // NOTE: a single SSE event may contain newlines (Markdown tables).
-    // The browser joins multi-line `data:` lines into one message, so we
-    // pass event.data through untouched - never split it.
-    const data = event.data
-    if (onMessage) onMessage(data)
-  }
-
-  eventSource.onerror = error => {
-    if (onError) onError(error)
-    eventSource.close()
-  }
-
-  return eventSource
+  const queryString = new URLSearchParams(params).toString()
+  const connection = connectStream(url + '?' + queryString, { method: 'GET' })
+  if (onMessage) connection.onmessage = event => onMessage(event.data)
+  if (onError) connection.onerror = onError
+  return connection
 }
 
-export const connectPostSSE = (url, formData) => {
+export const connectPostSSE = (url, formData) => connectStream(url, { method: 'POST', body: formData })
+
+const connectStream = (url, options) => {
   const controller = new AbortController()
   const connection = {
     onmessage: null,
@@ -141,12 +158,13 @@ export const connectPostSSE = (url, formData) => {
     try {
       const token = localStorage.getItem('token')
       const response = await fetch(API_BASE_URL + url, {
-        method: 'POST',
+        method: options.method,
         headers: token ? { Authorization: 'Bearer ' + token } : {},
-        body: formData,
+        body: options.body,
         signal: controller.signal
       })
       if (!response.ok) {
+        if (response.status === 401) handleExpiredSession()
         let message = `请求失败（${response.status}）`
         try {
           const body = await response.json()
@@ -159,6 +177,7 @@ export const connectPostSSE = (url, formData) => {
       const reader = response.body.getReader()
       const decoder = new TextDecoder('utf-8')
       let buffer = ''
+      let completed = false
 
       const dispatch = block => {
         const data = block
@@ -166,6 +185,8 @@ export const connectPostSSE = (url, formData) => {
           .filter(line => line.startsWith('data:'))
           .map(line => line.slice(5).replace(/^ /, ''))
           .join('\n')
+        if (connection.closed) return
+        if (data === '[DONE]') completed = true
         if (data) connection.onmessage?.({ data })
       }
 
@@ -177,6 +198,7 @@ export const connectPostSSE = (url, formData) => {
         blocks.forEach(dispatch)
         if (done) {
           if (buffer.trim()) dispatch(buffer)
+          if (!completed && !connection.closed) throw new Error('响应意外结束，请重试')
           break
         }
       }
